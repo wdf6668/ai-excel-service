@@ -1849,16 +1849,21 @@ async function onRecStopped(rec) {
 const call = {
   on: false, state: "idle",
   stream: null, actx: null, analyser: null, buf: null, tickTimer: 0,
-  rec: null, chunks: [], recFailed: false,
+  rec: null, recFailed: false,
   speaking: false, silentSince: 0, hiSince: 0,
-  turn: 0, ctrl: null, sttCtrl: null,
+  turn: 0, ctrl: null, sttCtrl: null, sttTimedOut: false,
+  // 分段合并：一次发言可能被停顿切成多段，各段识别结果先累积在 acc，
+  // 直到「用户已沉默 && 所有分段识别完成」才合成一轮发给 AI（否则会只发半句话）。
+  acc: "", sttCount: 0, sttChain: Promise.resolve(),
   queue: [], pumping: false, stopPump: false, audio: null, resolvePlay: null,
   full: "", cutIdx: 0, pending: "", confirm: null, eagerDone: false,
 };
 const CALL_TH_SPEAK = 0.035;    // 闲时说话音量阈值（RMS）
-const CALL_SILENCE_MS = 900;    // 停顿多久算说完一轮（提速：1300→900，句中正常换气 <0.9s 不会截断）
+const CALL_SILENCE_MS = 1300;   // 停顿多久算说完一段（900ms 实测会把句中思考停顿切成半句——客户
+                                // 反馈「都是半句话」，回退 1300；整轮提交另由合并逻辑兜底）
 const CALL_TH_INT = 0.16;       // AI 说话期间插话阈值（远高于回声）
 const CALL_INT_HOLD_MS = 250;   // 插话需持续时长
+const CALL_STT_TIMEOUT_MS = 25000; // 识别超时兜底（服务器 CPU 忙时实测最长 14s）
 
 function callSetState(s) {
   call.state = s;
@@ -1902,7 +1907,9 @@ function callTick() {
   if (!call.on) return;
   const rms = callRms();
   const now = Date.now();
-  if (call.state === "listening") {
+  // 聆听 + 识别中都跑分段逻辑：识别期间用户接着说话要能开新分段（合并进同一轮），
+  // 而不是被当成插话打断——打断会把正在识别的半句直接作废（实测「说了没反应」）。
+  if (call.state === "listening" || call.state === "transcribing") {
     if (!call.speaking) {
       if (rms > CALL_TH_SPEAK) { call.speaking = true; call.silentSince = 0; callSegStart(); }
     } else if (rms > CALL_TH_SPEAK) {
@@ -1913,7 +1920,7 @@ function callTick() {
       call.speaking = false;
       callSegStop();
     }
-  } else if (call.state === "thinking" || call.state === "speaking" || call.state === "transcribing") {
+  } else if (call.state === "thinking" || call.state === "speaking") {
     if (rms > CALL_TH_INT) {
       if (!call.hiSince) call.hiSince = now;
       else if (now - call.hiSince >= CALL_INT_HOLD_MS) { call.hiSince = 0; callInterrupt(); }
@@ -1931,13 +1938,14 @@ function callPickMime() {
 
 function callSegStart() {
   try {
-    call.chunks = [];
     const mime = callPickMime();
     const rec = new MediaRecorder(call.stream, mime ? { mimeType: mime } : undefined);
-    rec.ondataavailable = (e) => { if (e.data && e.data.size) call.chunks.push(e.data); };
-    rec.onstop = () => { if (call.rec === rec) callSegDone(rec); };
+    rec.chunks = [];  // 每个录音器自带缓冲：上一段还没收尾时又开口，两段音频绝不能混在一起
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) rec.chunks.push(e.data); };
+    rec.onstop = () => callSegDone(rec);  // 无条件处理：快速续说时旧段不许被丢弃（实测「说的丢了」）
     rec.start();
     call.rec = rec;
+    if (call.state === "transcribing") callSetState("listening");  // 识别期间续说 → 回聆听态继续录
   } catch (e) {
     if (!call.recFailed) { call.recFailed = true; callLine("sys", "本浏览器无法录音，建议用 Chrome/Edge 打开"); }
     callSetState("listening");
@@ -1948,35 +1956,74 @@ function callSegStop() {
   if (call.rec && call.rec.state !== "inactive") {
     try { call.rec.stop(); } catch (e) { if (call.on) callSetState("listening"); }
   } else if (call.on) {
-    callSetState("listening");
+    // 没有在录的段（录音器启动失败等）：有待提交内容照常提交，否则回聆听
+    if (call.acc) callTryCommit(); else callSetState("listening");
   }
 }
 
-async function callSegDone(rec) {
+/* 段收尾：建 blob → 排队识别（串行链，保证多段按顺序合并）。不再直接发给 AI。 */
+function callSegDone(rec) {
   if (call.rec === rec) call.rec = null;
-  const blob = new Blob(call.chunks, { type: rec.mimeType || "audio/webm" });
-  call.chunks = [];
+  const blob = new Blob(rec.chunks || [], { type: rec.mimeType || "audio/webm" });
+  rec.chunks = [];
   if (!call.on) return;
-  if (blob.size < 600) { callSetState("listening"); return; }  // 太短=环境噪声，忽略
-  const turn = ++call.turn;
-  callSetState("transcribing");
-  const fd = new FormData();
-  fd.append("file", blob, "rec." + (String(rec.mimeType).includes("mp4") ? "mp4" : "webm"));
-  call.sttCtrl = new AbortController();
-  let text = "";
-  try {
-    const data = await api("/api/voice/transcribe", { method: "POST", body: fd, signal: call.sttCtrl.signal });
-    text = String(data.text || "").trim();
-  } catch (e) {
-    call.sttCtrl = null;
-    if (e && e.name === "AbortError") return;  // 被打断，状态由打断逻辑负责
-    if (call.on && turn === call.turn) { callLine("sys", "识别失败，请再说一次"); callSetState("listening"); }
+  const myTurn = call.turn;
+  if (blob.size < 600) {  // 太短=环境噪声，忽略；但可能有已累积的半句等着提交
+    if (!call.speaking) { if (call.acc) callTryCommit(); else callSetState("listening"); }
     return;
   }
-  call.sttCtrl = null;
-  if (!call.on || turn !== call.turn) return;
-  if (!text) { callLine("sys", "没听清，请再说一次"); callSetState("listening"); return; }
-  callAnswer(turn, text);
+  if (!call.speaking) callSetState("transcribing");
+  call.sttCount++;
+  // catch 兜底：识别链上任何意外异常都不许让后续段卡死（链断 = 麦克风永久失灵）
+  call.sttChain = call.sttChain.then(() => runStt(blob, myTurn)).catch(() => {
+    if (call.on && !call.speaking && !call.sttCount && call.state === "transcribing") callSetState("listening");
+  });
+}
+
+/* 识别一段并并入当前发言；所有段识别完且用户已沉默 → 合成完整一轮提交。
+   识别中用户继续说话（call.speaking=true）时不提交，等下一段合并——这正是
+   「半句话」的根治点：AI 只会收到完整的一轮，而不是停顿处的前半截。 */
+async function runStt(blob, myTurn) {
+  let text = "";
+  let errMsg = "";
+  const fd = new FormData();
+  const isMp4 = blob.type && blob.type.includes("mp4");
+  fd.append("file", blob, "rec." + (isMp4 ? "mp4" : "webm"));
+  const ctrl = new AbortController();
+  call.sttCtrl = ctrl;
+  call.sttTimedOut = false;
+  const timer = setTimeout(() => {
+    call.sttTimedOut = true;
+    try { ctrl.abort(); } catch (e) { /* 兜底 */ }
+  }, CALL_STT_TIMEOUT_MS);
+  try {
+    const data = await api("/api/voice/transcribe", { method: "POST", body: fd, signal: ctrl.signal });
+    text = String(data.text || "").trim();
+  } catch (e) {
+    if (e && e.name === "AbortError" && !call.sttTimedOut) errMsg = "";  // 挂断/打断：状态由那边负责
+    else errMsg = call.sttTimedOut ? "识别超时，请再说一次" : "识别失败，请再说一次";
+  } finally {
+    clearTimeout(timer);
+    if (call.sttCtrl === ctrl) call.sttCtrl = null;
+    call.sttCount = Math.max(0, call.sttCount - 1);
+  }
+  if (!call.on || myTurn !== call.turn) return;  // 已挂断/被打断：丢弃过期识别结果
+  if (text) call.acc += text;
+  if (call.speaking) { callSetState("listening"); return; }  // 用户又开口 → 等下一段合并
+  if (call.sttCount > 0) return;  // 后面还有段在排队：等它们合并完再提交
+  if (errMsg) callLine("sys", errMsg);
+  if (call.acc) { callTryCommit(); return; }
+  if (!errMsg) callLine("sys", "没听清，请再说一次");
+  callSetState("listening");
+}
+
+/* 满足「无在途识别 && 已沉默 && 有内容」才提交整轮；否则继续等合并 */
+function callTryCommit() {
+  if (!call.on || call.sttCount > 0 || call.speaking) return;
+  const text = (call.acc || "").trim();
+  call.acc = "";
+  if (!text) return;
+  callAnswer(++call.turn, text);
 }
 
 function callAnswer(turn, text) {
@@ -2143,6 +2190,7 @@ function callInterrupt() {
   call.stopPump = true;
   call.queue = [];
   call.pending = "";
+  call.acc = "";  // 打断时清掉未提交的发言（正常情况下提交后才会进入可打断态）
   stopCallAudio();
   if (call.resolvePlay) { const r = call.resolvePlay; call.resolvePlay = null; r(false); }
   const hadStream = !!call.ctrl;
@@ -2202,7 +2250,8 @@ async function startCall() {
   call.on = true;
   call.turn = 0;
   call.speaking = false; call.silentSince = 0; call.hiSince = 0;
-  call.stopPump = false; call.queue = []; call.chunks = [];
+  call.stopPump = false; call.queue = [];
+  call.acc = ""; call.sttCount = 0; call.sttChain = Promise.resolve();
   callSetState("listening");
   callLine("sys", "通话已接通 — 直接说话，停一下我来回答");
   clearInterval(call.tickTimer);
@@ -2226,7 +2275,7 @@ function endCall() {
   if (call.sttCtrl) { try { call.sttCtrl.abort(); } catch (e) {} call.sttCtrl = null; }
   if (call.rec && call.rec.state !== "inactive") { try { call.rec.stop(); } catch (e) {} }
   call.rec = null;
-  call.chunks = [];
+  call.acc = ""; call.sttCount = 0;  // 挂断丢弃未提交的发言，下次接通从零开始
   call.speaking = false;
   callCleanupMedia();
   $("call-view").classList.add("hidden");
