@@ -55,6 +55,18 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
    - OUTPUT_DIR：结果目录。**结果文件名必须体现客户的实际需求意图**，保存到 OUTPUT_DIR 下
      并按意图命名（例：需求是筛出没有交易的客户 → 「没有交易的客户.xlsx」；一次生成多个结果
      文件时，每个文件按各自内容分别命名）。禁止使用 output.xlsx 这类与需求无关的通用名。
+4b. **无输入文件（无中生有新建模式）**：本次提示若没有列出任何【文件X：原名】与
+   FILE_N_PATH，说明没有可读取的数据源，需求是「新建表格」或「往已有文件记录/追加内容」：
+   用 openpyxl 新建工作簿（from openpyxl import Workbook；多 sheet 用 wb.create_sheet）
+   按需求写出表头与格式（数据下拉选项用 from openpyxl.worksheet.datavalidation import
+   DataValidation），保存到 OUTPUT_DIR 并按需求意图命名；print 摘要以「已生成《文件名》」
+   开头并列出建好的表头。**依赖已有数据才能完成的需求（筛选/统计/比对）不适用本条**：
+   没有数据禁止编造，直接只输出一行文字「⚠️ 该需求需要先上传数据文件」（不要输出代码块）。
+4c. **同名 = 原地更新（往已有文件追加/修改记录）**：当需求是往某个已有文件追加或修改
+   记录、且该文件已作为输入文件给出时，产出文件名必须与目标文件原名**完全一致（含
+   扩展名）**——系统识别同名后会直接更新该文件本身（不产生副本、不加序号改名）；
+   写入前必须先读入目标文件的全部原有内容，把新记录**追加在已有行之后**，严禁清空、
+   覆盖或丢弃任何已有行；print 摘要以「已更新《文件名》」开头并写明更新前后的总行数。
 5. 结果文件写法（客户要求：老文件原封不动，结果放新表）：
    - **只上传了 1 个文件**的计算/统计/汇总类需求：**必须以该输入文件为底**——
      用 `load_workbook(FILE_1_PATH)` 把原文件整个读进来，`create_sheet(...)` 新增一个
@@ -67,7 +79,8 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
      （多文件比对/合并的明细与汇总各占一个工作表），按第 4 条的意图文件名保存，
      所有输入文件同样原封不动；
    - 修改原有表格并保留格式时用 openpyxl 加载输入文件修改后，按第 4 条的意图文件名保存
-     （输入文件本身永不改动，改动都落在输出副本上）；
+     （客户上传的原始文件本身永不改动，改动都落在输出副本上；**唯一例外见 4c**：
+     需求明确指名追加/修改的、由本系统生成的结果文件，同名产出=原地更新它本身）；
    - 新增统计/分析结果时尽量保留原表全部内容。
 6. 禁止使用 os/sys/subprocess/eval/exec/globals()/locals()/vars()/getattr()/setattr()/
    双下划线属性，禁止访问网络和文件系统其他路径（这些一律会被安全检查拒绝并重试）。
@@ -228,8 +241,13 @@ def _probe_need_confirm(probe_text: str) -> str:
 
 
 def _files_preamble(files_info: list[dict]) -> list[str]:
-    """文件结构前缀：单文件=【文件结构】；多文件=文件A/B/C…与 FILE_N_PATH 对应说明。"""
+    """文件结构前缀：单文件=【文件结构】；多文件=文件A/B/C…与 FILE_N_PATH 对应说明；
+    空列表（r49 无中生有新建模式）=明确告知没有任何输入文件与路径变量。"""
     user_parts: list[str] = []
+    if not files_info:
+        return ["【文件结构】本次任务**没有任何输入文件**（无中生有新建/记录任务）："
+                "【输入】路径变量 FILE_1_PATH、INPUT_PATH 等**不存在**（引用会 NameError）；"
+                "但 **OUTPUT_PATH 与 OUTPUT_DIR 永远存在**（结果文件写出用），引用它们完全合法。"]
     if len(files_info) == 1:
         user_parts += ["【文件结构】", files_info[0]["text"], ""]
     else:
@@ -264,8 +282,10 @@ VERIFY_SYSTEM_PROMPT = (
     "5. **产物形态**：结果文件名与内容类型是否符合需求（要筛出名单的不能是原表照搬）。\n"
     "判定协议（只输出这些，不要解释）：\n"
     "- **存在确凿矛盾** → 第一行以「【校验不通过】」开头，一句话写明矛盾；若你能直接修，"
-    "紧跟着输出一个完整正确的 ```python 代码块（同一执行协议：读输入文件、结果写 OUTPUT_PATH、"
-    "print 含『已生成《…》』的摘要）；修不了就只写明疑点，不要编造代码。\n"
+    "紧跟着输出一个完整正确的 ```python 代码块（同一执行协议：读输入文件、结果写 OUTPUT_PATH 或 "
+    "OUTPUT_DIR 下的意图文件名、print 含『已生成《…》』的摘要）；修不了就只写明疑点，不要编造代码。\n"
+    "- **环境事实（禁止误判）**：OUTPUT_PATH 与 OUTPUT_DIR 由系统注入、任何任务里都存在，"
+    "引用它们**绝不是**「未定义变量」；不存在的只有 FILE_N_PATH/INPUT_PATH（无输入文件任务）。\n"
     "- **没有确凿矛盾** → 只输出一行：【校验通过】。风格、顺序、可优化项一律不算问题；"
     "证据不足时宁可放过，不可误伤。\n"
     "禁止输出除上述判定外的任何内容（不要寒暄、不要重复需求）。"
@@ -327,6 +347,11 @@ def _build_messages(instruction: str, files_info: list[dict], history: list[dict
     probe_text=勘察轮亲眼核实的表格事实（非空则注入，且优先级高于摘要）。"""
     user_parts: list[str] = _files_preamble(files_info)
     user_parts += ["【处理需求】", instruction]
+    if not files_info:
+        # r49 无中生有模式：把系统提示 4b/4c 的执行口径再钉一遍（新建 or 明确拒绝）
+        user_parts += ["", "【本次任务无输入文件——按系统提示第 4b/4c 条执行：可以无中生有"
+                            "新建表格/记录文件；依赖已有数据的需求则只输出"
+                            "「⚠️ 该需求需要先上传数据文件」，绝不编造数据。】"]
     if probe_text:
         user_parts += [
             "", "【勘察结果（你上一步只读脚本亲眼核实的表格事实）】", probe_text,
@@ -557,7 +582,8 @@ def _run_code(code: str, input_paths: list[Path], output_path: Path,
         pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(BASE_DIR) if not pp else str(BASE_DIR) + os.pathsep + pp
         env.update({
-            "INPUT_PATH": str(input_paths[0]),
+            # r49：无输入文件（新建模式）没有首文件——INPUT_PATH 置空串，避免越界崩溃
+            "INPUT_PATH": str(input_paths[0]) if input_paths else "",
             "OUTPUT_PATH": str(output_path),
             "OUTPUT_DIR": str(output_path.parent),
             "REQUIRE_OUTPUT": "1" if require_output else "0",
@@ -678,6 +704,33 @@ def process_excel_request(user_id: int, file_ids: list[int], instruction: str,
     return result
 
 
+def _auto_attach_targets(conversation_id: int, instruction: str) -> list[int]:
+    """r49：空槽位时把需求点名的会话文件挂为处理目标（追加/修改记录场景）。
+
+    只认两种精确写法：完整原名（乱记.xlsx）或书名号全名（《乱记》）出现在需求里，
+    且必须是 .xlsx/.xlsm——不做模糊/去扩展名猜测，防止误挂造成同名覆盖。
+    """
+    try:
+        rows = query_all(
+            "SELECT id, original_name FROM files "
+            "WHERE conv_id = ? AND status = 'ok' ORDER BY id ASC", (conversation_id,))
+    except Exception:  # noqa: BLE001 - 挂载是增强，失败回落新建模式
+        log.exception("r49 自动挂载查询失败 conv=%s", conversation_id)
+        return []
+    ids = []
+    for r in rows:
+        name = r["original_name"] or ""
+        if not name.lower().endswith((".xlsx", ".xlsm")):
+            continue
+        stem = name.rsplit(".", 1)[0]
+        if name in instruction or f"《{stem}》" in instruction:
+            ids.append(r["id"])
+    if ids:
+        log.info("r49 自动挂载目标文件 conv=%s ids=%s instruction=%s",
+                 conversation_id, ids, instruction[:150])
+    return ids
+
+
 def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                   conversation_id: int | None) -> dict:
     # 0) 开通门禁：管理员未开通 AI → 明确拒绝（与聊天门禁同口径）
@@ -686,8 +739,12 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
 
     # 1) 前置校验（任一失败 → 结构化错误即止，服务不崩）
-    if not file_ids:
-        return fail("NO_FILE", "请先选择要处理的文件")
+    if not file_ids and conversation_id:
+        # r49：槽位为空但需求点名了会话已有文件的完整原名（《乱记》.xlsx / 《乱记》）
+        # → 自动挂为处理目标（追加/修改记录场景）。仅空槽位触发：常规流程槽位里有
+        # 上传文件，行为完全不变；匹配是精确子串，绝不模糊猜测。
+        file_ids = _auto_attach_targets(conversation_id, instruction)
+    create_mode = not file_ids  # r49：仍无文件 = 无中生有新建模式（SYSTEM_PROMPT 4b）
     rows: list[dict] = []
     input_paths: list[Path] = []
     for fid in file_ids:
@@ -747,7 +804,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     probe_text = ""
     try:
         probe_feedback = ""
-        for p_attempt in (1, 2):
+        for p_attempt in (() if create_mode else (1, 2)):  # r49 新建模式无表可勘察，直接跳过
             preply = llm_chat(_build_probe_messages(instruction, files_info, history,
                                                     probe_feedback),
                               purpose="code", llm_cfg=llm_cfg, user_id=user_id)
@@ -808,6 +865,12 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                          purpose="code", llm_cfg=llm_cfg, user_id=user_id)
         code = extract_python_code(reply)
         if not code:
+            if create_mode and "需要先上传" in (reply or ""):
+                # r49 4b 协议：依赖已有数据的需求被模型明确拒绝 → 直接给客户清晰提示，
+                # 不进重试空转（重试也拿不到不存在的数据）
+                line = next((ln.strip() for ln in (reply or "").splitlines() if ln.strip()), "")
+                return fail("NO_FILE",
+                            line.removeprefix("⚠️").strip() or "该需求需要先上传数据文件")
             log.warning("计算轮未返回代码 uid=%s round=%s len=%d head=%s tail=%s",
                         user_id, round_no, len(reply or ""),
                         (reply or "").replace("\n", " ")[:200],
@@ -928,7 +991,8 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             recon_done_fix = False
             recon_passed = False
             r_reason = ""
-            for r_attempt in (1, 2, 3):
+            for r_attempt in (() if create_mode else (1, 2, 3)):
+                # r49：新建模式没有源数据可对账，空循环直接跳过（不生成对账脚本）
                 # 生成对账脚本（结论/执行反馈带生成重试，最多 2 次生成机会）
                 r_code = None
                 r_fb = recon_feedback
@@ -1059,22 +1123,77 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     return last_failure
 
 
+def _replace_in_place(p: Path, tgt: dict, user_id: int, instruction: str, rounds: int) -> bool:
+    """r49 同名原地更新：新产出覆盖目标结果文件的存储位置（覆盖前留单代 .bak 备份，
+    不入库不显示、出问题可人工恢复），并更新同一条 files 记录——file_id 不变，
+    前端文件列表/下载/预览自动指向新内容，不产生副本、不堆积改名文件。
+    复制失败返回 False（绝不半途覆盖）；记录更新失败只记日志（磁盘内容已更新）。"""
+    dest = BASE_DIR / tgt["stored_path"]
+    try:
+        if dest.exists():
+            shutil.copy2(dest, dest.with_name(dest.name + ".bak"))
+        shutil.copy2(p, dest)
+        size = dest.stat().st_size
+    except OSError:
+        log.exception("r49 原地更新复制失败 fid=%s name=%s", tgt["id"], tgt["original_name"])
+        return False
+    p.unlink(missing_ok=True)
+    try:
+        execute(
+            "UPDATE files SET size = ?, status = 'ok', meta_json = ? WHERE id = ? AND user_id = ?",
+            (size, json.dumps({"rounds": rounds, "instruction": instruction[:500],
+                               "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                              ensure_ascii=False),
+             tgt["id"], user_id))
+    except Exception:  # noqa: BLE001 - 磁盘内容已更新，记录刷新失败不阻断交付
+        log.exception("r49 更新文件记录失败 fid=%s（磁盘内容已更新）", tgt["id"])
+    log.info("r49 原地更新结果文件 uid=%s fid=%s name=%s size=%s",
+             user_id, tgt["id"], tgt["original_name"], size)
+    return True
+
+
 def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code: str,
                       result: dict, produced: list[Path],
                       conversation_id: int | None, rounds: int) -> dict:
     """成功落地：批量写文件记录、使用日志、会话摘要。非关键步骤失败仅记日志。"""
-    stem = rows[0]["original_name"].rsplit(".", 1)[0]
+    stem = rows[0]["original_name"].rsplit(".", 1)[0] if rows else "新建"  # r49 新建模式无输入
     ts = datetime.now().strftime("%H%M%S")
     used_names = {r["original_name"] for r in rows}  # 结果名避免与输入重名
+    # r49 同名=原地更新：作为输入挂进来的「本系统生成的结果文件」，产出同名 → 覆盖它本身
+    # （客户上传的 kind=input 原始文件不进此表 → 永远走改名副本，原件不受影响）
+    replace_targets = {
+        (r.get("original_name") or "").casefold(): r
+        for r in rows if r.get("kind") == "output" and r.get("original_name")
+    }
     outputs: list[dict] = []
 
     for i, p in enumerate(produced, 1):
         # 生成可读结果名；模型自定义文件名则保留原名
         if p.name.startswith("output"):
             ext = p.suffix or ".xlsx"
-            name = f"{stem}_处理_{ts}{ext}" if len(produced) == 1 else f"{stem}_处理_{ts}_{i}{ext}"
+            # r49b：模型写出兜底名 output.xlsx 但摘要写了意图名（已生成《X.xlsx》）
+            # → 用意图名（仅单产物时；多产物无法一一对应，保持旧兜底名）
+            intent = ""
+            if len(produced) == 1:
+                m = re.search(r"已(?:生成|更新)《([^》]+?)》", result.get("stdout") or "")
+                if m:
+                    cand = m.group(1).strip().replace("\\", "/").rsplit("/", 1)[-1]
+                    if cand.lower().endswith((".xlsx", ".xlsm", ".csv")) \
+                            and not re.search(r'[/\\:*?"<>|]', cand):
+                        intent = cand
+            name = intent or (
+                f"{stem}_处理_{ts}{ext}" if len(produced) == 1
+                else f"{stem}_处理_{ts}_{i}{ext}")
         else:
             name = p.name
+        # r49：先判原地更新（同名目标），再走防重命名——顺序不能反
+        tgt = replace_targets.get(name.casefold())
+        if tgt is not None:
+            if not _replace_in_place(p, tgt, user_id, instruction, rounds):
+                return fail("INTERNAL_ERROR",
+                            f"更新《{tgt['original_name']}》失败，请重试")
+            outputs.append({"file_id": tgt["id"], "name": tgt["original_name"]})
+            continue
         base, n = name, 2
         while name in used_names:
             name = f"{Path(base).stem}_{n}{Path(base).suffix}"
@@ -1087,7 +1206,7 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
             new_file_id = execute(
                 "INSERT INTO files (user_id, kind, original_name, stored_path, size, parent_id, status, meta_json, conv_id) "
                 "VALUES (?, 'output', ?, ?, ?, ?, 'ok', ?, ?)",
-                (user_id, name, rel_path, size, rows[0]["id"],
+                (user_id, name, rel_path, size, rows[0]["id"] if rows else None,  # r49 新建模式无父文件
                  json.dumps({"rounds": rounds, "instruction": instruction[:500],
                              "index": i, "total": len(produced)}, ensure_ascii=False),
                  conversation_id),
@@ -1106,7 +1225,8 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
     # 文件名和合计数全丢掉，客户只看到一条残缺片段）；无「已生成」则退回最后一行
     stdout_text = (result.get("stdout") or "").strip()
     _lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
-    _start = next((i for i, ln in enumerate(_lines) if "已生成" in ln), None)
+    _start = next((i for i, ln in enumerate(_lines)
+                   if "已生成" in ln or "已更新" in ln), None)  # r49：原地更新摘要以「已更新」开头
     if _start is not None:
         summary = "\n".join(_lines[_start:])[:1000]
     else:
@@ -1119,7 +1239,8 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
         log_usage(user_id, "process", {
             "input_file_ids": [r["id"] for r in rows],
             "output_file_ids": [o["file_id"] for o in outputs],
-            "input_file_id": rows[0]["id"], "output_file_id": outputs[0]["file_id"],
+            "input_file_id": rows[0]["id"] if rows else None,  # r49 新建模式无输入
+            "output_file_id": outputs[0]["file_id"],
             "rounds": rounds, "instruction": instruction[:200],
         })
     except Exception:  # noqa: BLE001

@@ -883,14 +883,18 @@ function fallbackInstruction() {
 
 async function runProcess(instruction, card) {
   const fileIds = uploadedFileIds();
-  if (!fileIds.length) { toast("请先在左侧上传至少一个文件", true); return; }
+  // r49：AI 确认卡（card）允许空文件发起——无中生有建文件/自动挂载目标文件由后端处理；
+  // 无确认卡的旧路径仍要求先传文件（防御，正常到不了）
+  if (!fileIds.length && !card) { toast("请先在左侧上传至少一个文件", true); return; }
   if (!instruction) { toast("请先在聊天中描述你的处理需求", true); return; }
   if (state.busy) return;
 
   if (card) card.querySelectorAll("button").forEach(b => { b.disabled = true; });
   state.busy = true;
   $("chat-send").disabled = true;
-  const thinking = addBubble("assistant", `正在分析 ${fileIds.length} 个文件并计算，请稍候…`);
+  const thinking = addBubble("assistant", fileIds.length
+    ? `正在分析 ${fileIds.length} 个文件并计算，请稍候…`
+    : "正在处理，请稍候…");
   thinking.classList.add("thinking");
 
   // 无会话时先建会话（结果摘要需要落到会话历史）

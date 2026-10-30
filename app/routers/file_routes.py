@@ -162,8 +162,8 @@ def process(payload: dict, user: dict = Depends(current_user)):
     file_ids = list(dict.fromkeys(file_ids))  # 去重保序
     instruction = str(payload.get("instruction", "")).strip()
     conv_id = payload.get("conversation_id")
-    if not file_ids:
-        return fail("VALIDATION_ERROR", "请先选择要处理的文件", status=422)
+    # r49：file_ids 允许为空——无中生有建文件/按需求自动挂载会话目标文件由
+    # processor._process_impl 处理（旧版此处 422 拦截导致「确认建文件」永远失败）
     if not instruction:
         return fail("VALIDATION_ERROR", "请填写处理需求", status=422)
 
