@@ -29,13 +29,14 @@ def create_app() -> FastAPI:
         return resp
 
     # 路由
-    from .routers import admin_routes, auth_routes, chat_routes, file_routes, meta_routes
+    from .routers import admin_routes, auth_routes, chat_routes, file_routes, meta_routes, voice_routes
 
     app.include_router(auth_routes.router)
     app.include_router(meta_routes.router)
     app.include_router(chat_routes.router)
     app.include_router(file_routes.router)
     app.include_router(admin_routes.router)
+    app.include_router(voice_routes.router)
 
     install_error_handlers(app)
 

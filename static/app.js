@@ -400,6 +400,77 @@ function autoGrow() {
   ta.style.height = Math.min(ta.scrollHeight, 170) + "px";
 }
 
+/* 流式标记裁剪：增量渲染时先不显示 [[CONFIRM]]/[[QUERY]] 标记块（权威结果由 final 事件整体替换） */
+function stripMarkers(s) {
+  const i1 = s.indexOf("[[CONFIRM]]");
+  const i2 = s.indexOf("[[QUERY]]");
+  let cut = -1;
+  if (i1 >= 0) cut = i1;
+  if (i2 >= 0 && (cut < 0 || i2 < cut)) cut = i2;
+  return cut >= 0 ? s.slice(0, cut) : s;
+}
+
+/* 流式发消息（SSE）：成功返回 {reply, confirm}；期间每个增量回调 onDelta(delta)。
+   回退与兜底（只能向好处发展）：
+   - 后端还是旧版（404/405，请求未被处理）→ 自动回退旧非流式端点，结果结构一致；
+   - 门禁/校验等权威错误（非200 JSON）→ 与旧路径一样抛错，不重复提交（消息可能已落库）；
+   - 流断开且没拿到 final → 抛“回复不完整”错误，绝不静默吞掉。 */
+async function postChatStream(convId, content, onDelta) {
+  const fallbackOld = () =>
+    api(`/api/conversations/${convId}/messages`, { method: "POST", body: { content } });
+  let resp;
+  try {
+    resp = await fetch(`/api/conversations/${convId}/messages/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    });
+  } catch (e) {
+    toast("网络错误，请检查连接后重试", true);
+    throw e;
+  }
+  if (resp.status === 404 || resp.status === 405) return fallbackOld();
+  const ctype = resp.headers.get("content-type") || "";
+  if (!resp.ok || !ctype.includes("text/event-stream")) {
+    let data = null;
+    try { data = await resp.json(); } catch (e) { /* 非 JSON 走统一错误 */ }
+    if (data && data.ok === true) return data;  // 意外返回了普通成功 JSON，直接用
+    const message = (data && data.error && data.error.message) || `请求失败（${resp.status}）`;
+    const err = new Error(message);
+    err.code = data && data.error && data.error.code;
+    err.detail = data && data.error && data.error.detail;
+    throw err;
+  }
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let reply = null, confirm = null, errored = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const frame = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const line = frame.split("\n").find(l => l.startsWith("data:"));
+      if (!line) continue;
+      let obj = null;
+      try { obj = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+      if (obj && typeof obj.delta === "string") onDelta(obj.delta);
+      else if (obj && obj.final) { reply = obj.final.reply; confirm = obj.final.confirm; }
+      else if (obj && obj.error) errored = obj.error;
+    }
+  }
+  if (errored) {
+    const err = new Error(errored.message || "请求失败");
+    err.code = errored.code;
+    throw err;
+  }
+  if (reply == null) throw new Error("连接中断，回复不完整，请重试");
+  return { reply, confirm };
+}
+
 async function sendChat() {
   const input = $("chat-text");
   const content = input.value.trim();
@@ -425,10 +496,18 @@ async function sendChat() {
   const confirmWord = /^\s*(是|是的|好的?|可以|确认|确认开始|开始|开始吧|开始处理|可以开始|直接开始|没问题|行)[!！。.~～\s]*$/.test(content);
   const thinking = addBubble("assistant", "思考中…");
   thinking.classList.add("thinking");
+  const bub = thinking.querySelector(".bubble");
+  let streamText = "";
+  let gotDelta = false;
   try {
-    const data = await api(`/api/conversations/${state.convId}/messages`, {
-      method: "POST",
-      body: { content },
+    const data = await postChatStream(state.convId, content, (d) => {
+      streamText += d;
+      if (!gotDelta) {
+        gotDelta = true;
+        thinking.classList.remove("thinking");
+      }
+      bub.innerHTML = renderMarkdown(stripMarkers(streamText));
+      scrollChat();
     });
     thinking.remove();
     addBubble("assistant", data.reply);
@@ -439,6 +518,7 @@ async function sendChat() {
       if (instr) addConfirmCard(instr);
     }
     autoTitleSession(content);  // 首条消息自动生成会话名（标签仍为默认名时）
+    speakReply(data.reply);  // 语音播报开着就念回复（内部自判断开关，未接=空函数）
   } catch (err) {
     thinking.remove();
     addBubble("error", "⚠️ " + err.message + (err.detail ? "\n" + tidyDetail(err.detail) : ""));
@@ -1607,6 +1687,156 @@ function initMobileMenu() {
   if (mask) mask.onclick = () => document.body.classList.remove("menu-open");
 }
 
+/* ---------- 语音（电脑/手机网页版通用）：🎤 录音→服务端识别→自动发送；🔊 回复朗读 ---------- */
+const voice = {
+  on: false,        // 回复朗读开关（localStorage 持久化）
+  rec: null,        // MediaRecorder（非 null = 正在录音）
+  stream: null,     // 麦克风流
+  chunks: [],
+  stopTimer: null,  // 最长 60s 自动停止
+  audio: null,      // 正在播放的朗读音频
+};
+
+function setVoiceBtn() {
+  const b = $("btn-voice");
+  if (!b) return;
+  b.textContent = voice.on ? "🔊 语音开" : "🔇 语音关";
+  b.classList.toggle("active", voice.on);
+}
+
+function initVoice() {
+  try { voice.on = localStorage.getItem("voiceOn") === "1"; } catch (e) { /* 隐私模式忽略 */ }
+  setVoiceBtn();
+  const vb = $("btn-voice");
+  if (vb) vb.onclick = () => {
+    voice.on = !voice.on;
+    try { localStorage.setItem("voiceOn", voice.on ? "1" : "0"); } catch (e) {}
+    setVoiceBtn();
+    if (!voice.on) stopSpeak();
+    toast(voice.on ? "已开启语音播报：AI 回复会朗读出来" : "已关闭语音播报");
+  };
+  const mb = $("btn-mic");
+  if (mb) mb.onclick = toggleMic;
+}
+
+function stopSpeak() {
+  if (voice.audio) {
+    try { voice.audio.pause(); } catch (e) {}
+    voice.audio = null;
+  }
+  try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) {}
+}
+
+/* 朗读回复：优先服务端 Edge TTS（音色自然），失败自动切浏览器自带语音，再失败静默 */
+async function speakReply(text) {
+  if (!voice.on || !text) return;
+  const clean = String(text)
+    .replace(/\[\[[\s\S]*?\]\]/g, "")
+    .replace(/```[\s\S]*?```/g, "。")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return;
+  stopSpeak();
+  try {
+    const r = await fetch("/api/voice/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: clean.slice(0, 2000) }),
+    });
+    if (!r.ok) throw new Error("tts " + r.status);
+    const blob = await r.blob();
+    if (!blob.size) throw new Error("empty audio");
+    const a = new Audio(URL.createObjectURL(blob));
+    voice.audio = a;
+    a.onended = () => { if (voice.audio === a) voice.audio = null; };
+    await a.play();
+    return;
+  } catch (e) { /* 服务端合成不可用 → 浏览器兜底 */ }
+  try {
+    const u = new SpeechSynthesisUtterance(clean.slice(0, 500));
+    u.lang = "zh-CN";
+    speechSynthesis.speak(u);
+  } catch (e) { /* 兜底也失败：静默，绝不影响聊天 */ }
+}
+
+async function toggleMic() {
+  if (voice.rec && voice.rec.state === "recording") { stopRec(); return; }
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    toast("当前浏览器不支持录音，请使用 Chrome / Edge / 系统自带浏览器打开", true);
+    return;
+  }
+  try {
+    voice.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    toast("无法访问麦克风，请在浏览器设置里允许麦克风权限后重试", true);
+    return;
+  }
+  stopSpeak();
+  voice.chunks = [];
+  let rec;
+  try {
+    const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"]
+      .find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m));
+    rec = mime ? new MediaRecorder(voice.stream, { mimeType: mime }) : new MediaRecorder(voice.stream);
+  } catch (e) {
+    toast("录音启动失败，请重试", true);
+    voice.stream.getTracks().forEach(t => t.stop());
+    voice.stream = null;
+    return;
+  }
+  voice.rec = rec;
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) voice.chunks.push(e.data); };
+  rec.onstop = () => onRecStopped(rec);
+  rec.start();
+  const mb = $("btn-mic");
+  if (mb) mb.classList.add("recording");
+  toast("正在录音…说完再点一次麦克风发送（最长 60 秒）");
+  clearTimeout(voice.stopTimer);
+  voice.stopTimer = setTimeout(stopRec, 60000);
+}
+
+function stopRec() {
+  clearTimeout(voice.stopTimer);
+  if (voice.rec && voice.rec.state === "recording") {
+    try { voice.rec.stop(); } catch (e) {}
+  }
+  const mb = $("btn-mic");
+  if (mb) mb.classList.remove("recording");
+}
+
+async function onRecStopped(rec) {
+  if (voice.rec !== rec) return;   // 已被新一轮替换
+  voice.rec = null;
+  if (voice.stream) { voice.stream.getTracks().forEach(t => t.stop()); voice.stream = null; }
+  const blob = new Blob(voice.chunks, { type: rec.mimeType || "audio/webm" });
+  voice.chunks = [];
+  if (!blob.size) { toast("没有录到声音，请重试", true); return; }
+
+  const ta = $("chat-text");
+  const prev = ta.value;
+  ta.value = "识别中…";
+  ta.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append("file", blob, "rec." + (String(rec.mimeType).includes("mp4") ? "mp4" : "webm"));
+    const data = await api("/api/voice/transcribe", { method: "POST", body: fd });
+    const text = String(data.text || "").trim();
+    if (!text) {
+      ta.value = prev;
+      toast("没听清，请再试一次", true);
+      return;
+    }
+    ta.value = prev ? (prev.replace(/[，,。\s]+$/, "") + "，" + text) : text;
+    autoGrow();
+    sendChat();  // 识别完成 → 自动发送（说话 → 出字 → 发出去）
+  } catch (err) {
+    ta.value = prev;
+    toast(err.message || "识别失败，请重试", true);
+  } finally {
+    ta.disabled = false;
+  }
+}
+
 /* ---------- 启动 ---------- */
 async function boot() {
   // 品牌信息（失败用默认值兜底，不阻断启动）
@@ -1618,6 +1848,7 @@ async function boot() {
 
   await initAuth();
   initMobileMenu();
+  initVoice();
 
   document.querySelectorAll(".tab").forEach(t =>
     t.addEventListener("click", () => {

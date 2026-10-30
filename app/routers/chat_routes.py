@@ -6,12 +6,13 @@ import logging
 import re
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from ..auth import current_user
 from ..config import BASE_DIR
 from ..db import execute, query_all, query_one
 from ..helpers import fail, ok
 from ..services.code_extract import extract_python_code
-from ..services.llm_client import LLMError, llm_chat, resolve_user_llm
+from ..services.llm_client import LLMError, llm_chat, llm_chat_stream, resolve_user_llm
 from ..services.processor import query_excel_data
 from ..usage import log_usage
 
@@ -360,3 +361,137 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
             (conv_id, stored))
     log_usage(user["id"], "chat", {"conv_id": conv_id})
     return ok({"reply": final_reply, "confirm": confirm})
+
+
+def _sse(obj: dict) -> str:
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+@router.post("/conversations/{conv_id}/messages/stream")
+def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(current_user)):
+    """流式聊天（打字机效果/语音回答专用）：SSE 逐字下发。
+
+    事件协议（data: 一行 JSON）：
+      {"delta": 增量文本}  →  客户端即时渲染（需自行裁掉 [[CONFIRM]]/[[QUERY]] 标记块）
+      {"final": {"reply", "confirm"}} → 权威最终回复，客户端用它整体替换临时气泡
+      {"error": {"code", "message"}} → 出错（错误同样落库，历史完整）
+      {"done": true} → 流结束
+    与 post_message 同构：同一门禁、同一历史口径、同一 QUERY 执行与 CONFIRM 拆解、同一落库。
+    门禁/校验错误在开流前以普通 JSON(非200) 返回；旧端点原样保留，客户端流式失败可回退。
+    """
+    content = str(payload.get("content", "")).strip()
+    file_id = payload.get("file_id")
+    if not content:
+        return fail("VALIDATION_ERROR", "消息内容不能为空", status=422)
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+
+    execute("INSERT INTO messages (conv_id, role, content, file_id) VALUES (?, 'user', ?, ?)",
+            (conv_id, content, int(file_id) if file_id else None))
+
+    llm_cfg = resolve_user_llm(user["id"])
+    if llm_cfg is None:
+        msg = "⚠️ AI 服务未开通，请联系管理员开通AI服务。"
+        execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                (conv_id, msg))
+        log_usage(user["id"], "chat_error", {"code": "LLM_NOT_GRANTED"})
+        return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
+
+    history_rows = query_all(
+        "SELECT role, content FROM messages "
+        "WHERE conv_id = ? AND role IN ('user', 'assistant') "
+        "ORDER BY id DESC LIMIT 8", (conv_id,))
+    history = [dict(r) for r in reversed(history_rows)][:-1]
+    file_ctx, file_paths = _conv_file_context(conv_id)
+    base_messages = ([{"role": "system", "content": CHAT_SYSTEM_PROMPT + file_ctx}]
+                     + history + [{"role": "user", "content": content}])
+
+    def gen():
+        # —— 1. LLM 流式生成（与 llm_chat 同一套错误码与限额） ——
+        reply = ""
+        try:
+            for ev in llm_chat_stream(base_messages, purpose="chat",
+                                      llm_cfg=llm_cfg, user_id=user["id"]):
+                if "delta" in ev:
+                    reply += ev["delta"]
+                    yield _sse({"delta": ev["delta"]})
+        except LLMError as e:
+            if e.code == "LLM_NOT_CONFIGURED":
+                e = LLMError(e.code, "AI 服务未接通，请联系管理员开通AI服务"
+                             if user.get("role") != "admin"
+                             else "尚未配置大模型接口，请在管理后台或 config.yaml 填写 API 地址 / 模型 / Key")
+            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                    (conv_id, f"⚠️ {e.message}"))
+            log_usage(user["id"], "chat_error", {"code": e.code})
+            yield _sse({"error": {"code": e.code, "message": e.message}})
+            yield _sse({"done": True})
+            return
+        except Exception:  # noqa: BLE001 保底：流中断也不能悄悄死掉
+            log.error("流式聊天未捕获异常 conv=%s", conv_id, exc_info=True)
+            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                    (conv_id, "⚠️ 服务内部错误，请重试"))
+            log_usage(user["id"], "chat_error", {"code": "INTERNAL"})
+            yield _sse({"error": {"code": "INTERNAL", "message": "服务内部错误，请重试"}})
+            yield _sse({"done": True})
+            return
+
+        # —— 2. QUERY 数据问答：执行与重试逻辑与 post_message 逐字同构 ——
+        try:
+            query_note = ""
+            q_blocks = _QUERY_RE.findall(reply)
+            reply = _QUERY_RE.sub("", reply)
+            if q_blocks:
+                if not file_paths:
+                    query_note = "\n\n⚠️ 当前会话还没有文件，先上传文件才能查询数据。"
+                else:
+                    code = extract_python_code(q_blocks[0])
+                    if not code:
+                        query_note = "\n\n⚠️ 未解析出可用的查询代码，请换个说法再问一次。"
+                    else:
+                        q = query_excel_data(code, file_paths, user["id"])
+                        if not q.get("ok"):
+                            try:
+                                retry_reply = llm_chat(
+                                    base_messages
+                                    + [{"role": "assistant", "content": reply},
+                                       {"role": "user", "content":
+                                        "你上次输出的查询代码未通过安全检查或执行失败："
+                                        + _tidy_query_error(q.get("error", ""))
+                                        + "。请修正后重新输出完整查询代码（仍需只读、"
+                                          "禁止 import os/sys/pathlib 等系统模块、不整表打印）。"}],
+                                    purpose="chat", llm_cfg=llm_cfg, user_id=user["id"],
+                                )
+                                retry_blocks = _QUERY_RE.findall(retry_reply)
+                                retry_code = extract_python_code(retry_blocks[0]) if retry_blocks else ""
+                                if retry_code:
+                                    q2 = query_excel_data(retry_code, file_paths, user["id"])
+                                    if q2.get("ok"):
+                                        q = q2
+                            except Exception:  # noqa: BLE001
+                                log.warning("QUERY 自动重试失败（沿用原错误）", exc_info=True)
+                        query_note = (("\n\n📊 查询结果：\n" + q["stdout"]) if q.get("ok")
+                                      else ("\n\n⚠️ 数据查询未成功："
+                                            + _tidy_query_error(q.get("error", "未知错误"))))
+                        log_usage(user["id"], "chat_query",
+                                  {"conv_id": conv_id, "ok": bool(q.get("ok"))})
+
+            clean, confirm = _extract_confirm(reply.strip())
+            final_reply = (clean + query_note).strip()
+            stored = final_reply + (f"\n[[CONFIRM]]\n{confirm}\n[[/CONFIRM]]" if confirm else "")
+            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
+                    (conv_id, stored))
+            log_usage(user["id"], "chat", {"conv_id": conv_id})
+            yield _sse({"final": {"reply": final_reply, "confirm": confirm}})
+            yield _sse({"done": True})
+        except Exception:  # noqa: BLE001 保底：QUERY/落库阶段失败也要有痕迹
+            log.error("流式聊天后处理异常 conv=%s", conv_id, exc_info=True)
+            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                    (conv_id, "⚠️ 回复后处理失败，请重试"))
+            log_usage(user["id"], "chat_error", {"code": "POSTPROC"})
+            yield _sse({"error": {"code": "POSTPROC", "message": "回复处理失败，请重试"}})
+            yield _sse({"done": True})
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

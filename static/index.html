@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>智能表格助手</title>
-<link rel="stylesheet" href="/static/style.css?v=20261030b">
+<link rel="stylesheet" href="/static/style.css?v=20261030c">
 </head>
 <body>
 
@@ -32,6 +32,7 @@
     <div class="brand"><button type="button" class="btn ghost" id="btn-menu" title="打开文件菜单">☰</button><span class="brand-logo" id="brand-logo"></span><span id="brand-title"></span></div>
     <div class="topbar-right">
       <span class="user-name" id="user-name"></span>
+      <button class="btn ghost" id="btn-voice" title="语音播报开关：开启后 AI 回复会朗读出来">🔇 语音关</button>
       <button class="btn ghost" id="btn-chpwd">修改密码</button>
       <button class="btn ghost" id="btn-logout">退出</button>
     </div>
@@ -72,7 +73,8 @@
           <div class="msg assistant"><div class="bubble">你好，请描述你的表格处理需求；上传文件、与 AI 聊清楚需求并确认后，将自动生成结果文件。</div></div>
         </div>
         <form class="chat-input" id="chat-form">
-          <textarea id="chat-text" rows="1" placeholder="输入消息…" autocomplete="off"></textarea>
+          <textarea id="chat-text" rows="1" placeholder="输入消息或点麦克风说话…" autocomplete="off"></textarea>
+          <button type="button" class="btn ghost mic" id="btn-mic" title="语音输入：点击开始录音，说完再点一次发送">🎤</button>
           <button type="submit" class="btn primary" id="chat-send">发送</button>
         </form>
       </div>
@@ -203,6 +205,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=20261030c"></script>
+<script src="/static/app.js?v=20261030d"></script>
 </body>
 </html>

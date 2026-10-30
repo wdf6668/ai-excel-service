@@ -220,3 +220,130 @@ def llm_chat(messages: list[dict], purpose: str = "chat", llm_cfg: LLMConfig | N
 
     # 兜底：两次都失败（429/超时），返回友好结构化错误
     raise LLMError("LLM_UNAVAILABLE", f"大模型暂时不可用（{last_err}），请稍后重试")
+
+
+def llm_chat_stream(messages: list[dict], purpose: str = "chat",
+                    llm_cfg: LLMConfig | None = None,
+                    user_id: int | None = None):
+    """流式版 llm_chat（语音/流式聊天专用，旧 llm_chat 原样保留作兜底）。
+
+    生成器：每次 yield {"delta": 增量文本}；正常结束再 yield {"done": True}。
+    失败语义与 llm_chat 一致（抛 LLMError，同一套错误码与 TOKEN 限额）：
+    - 尚未吐出任何 delta 前的瞬时错误（408/429/499/5xx/超时/网络）自动重试一次；
+    - 已吐出 delta 后中断 → 抛 LLM_STREAM_INTERRUPTED（不可重试，避免拼接出错误内容）；
+    - 网关 stream_options 的 usage 在结束时随事件给出并计入 TOKEN 用量。
+    """
+    cfg = llm_cfg or get_config().llm
+
+    if cfg.mode == "mock":
+        if purpose == "code":
+            raise LLMError("MOCK_NO_CODE", "mock 模式不生成处理代码")
+        yield {"delta": MOCK_REPLY}
+        yield {"done": True}
+        return
+    if cfg.mode == "file":
+        yield {"delta": ("（file 模式）已收到你的消息。选择文件并提交处理时，"
+                         "将用本地脚本替代大模型生成计算代码。" if purpose != "code"
+                         else _read_file_script(cfg.mock_script_path))}
+        yield {"done": True}
+        return
+
+    if not cfg.configured:
+        raise LLMError(
+            "LLM_NOT_CONFIGURED",
+            "尚未配置大模型接口，请在 config.yaml 填写 llm.api_base_url / model_name / api_key",
+        )
+
+    role, used, limit = _token_quota(user_id)
+    if role != "admin" and limit > 0 and used >= limit:
+        raise LLMError(
+            "TOKEN_LIMIT_EXCEEDED",
+            f"该账号 TOKEN 用量已达上限（{used}/{limit}），已自动停用 AI，请联系管理员调整额度",
+        )
+
+    url = cfg.api_base_url.rstrip("/") + "/chat/completions"
+    payload = {
+        "model": cfg.model_name,
+        "messages": messages,
+        "temperature": 0.1,
+        "max_tokens": cfg.max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    headers = {"Authorization": f"Bearer {cfg.api_key}"}
+    timeout = httpx.Timeout(cfg.timeout, connect=15.0)
+
+    last_err: str = ""
+    for attempt in range(2):
+        got_any = False       # 是否已向客户端吐出过增量
+        saw_done = False      # 是否收到 [DONE] 完整结束标记
+        usage = None
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                with client.stream("POST", url, json=payload, headers=headers) as resp:
+                    if resp.status_code in (408, 429, 499) or resp.status_code >= 500:
+                        body = resp.read()[:300].decode("utf-8", "replace")
+                        last_err = f"HTTP {resp.status_code}: {body}"
+                        log.warning("LLM 流式瞬时失败(第%d次)：%s", attempt + 1, last_err)
+                        continue
+                    if resp.status_code != 200:
+                        body = resp.read()[:300].decode("utf-8", "replace")
+                        raise LLMError("LLM_API_ERROR",
+                                       f"大模型接口返回 {resp.status_code}：{body}")
+                    for line in resp.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            saw_done = True
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        if isinstance(obj.get("usage"), dict):
+                            usage = obj["usage"]
+                        for ch in obj.get("choices") or []:
+                            delta = (ch.get("delta") or {}).get("content")
+                            if isinstance(delta, str) and delta:
+                                got_any = True
+                                yield {"delta": delta}
+            if not saw_done:
+                if got_any:
+                    raise LLMError("LLM_STREAM_INTERRUPTED",
+                                   "网络中断，回复不完整，请重发一次")
+                last_err = "流式连接提前结束"
+                log.warning("LLM 流式提前结束(第%d次)", attempt + 1)
+                continue
+            if not got_any:
+                last_err = "大模型返回了空内容"
+                log.warning("LLM 流式空回复(第%d次)", attempt + 1)
+                continue
+            # 计入 TOKEN 用量（与 llm_chat 同口径：首次触顶记一条使用记录）
+            total = _record_tokens(user_id, usage)
+            if (user_id and role != "admin" and limit > 0
+                    and used < limit <= used + total):
+                from ..usage import log_usage
+
+                log_usage(user_id, "token_limit_hit",
+                          {"tokens_used": used + total, "token_limit": limit})
+            yield {"done": True, "usage": usage}
+            return
+        except LLMError:
+            raise
+        except httpx.TimeoutException:
+            last_err = "请求超时" if not got_any else "流式读取超时"
+            log.warning("LLM 流式超时(第%d次, got_any=%s)", attempt + 1, got_any)
+            if got_any:
+                raise LLMError("LLM_STREAM_INTERRUPTED", "网络中断，回复不完整，请重发一次")
+        except httpx.HTTPError as e:
+            last_err = f"网络错误：{e}"
+            log.warning("LLM 流式网络错误(第%d次)：%s", attempt + 1, e)
+            if got_any:
+                raise LLMError("LLM_STREAM_INTERRUPTED", "网络中断，回复不完整，请重发一次")
+        except (KeyError, IndexError, ValueError) as e:
+            if got_any:
+                raise LLMError("LLM_STREAM_INTERRUPTED", "网络中断，回复不完整，请重发一次")
+            raise LLMError("LLM_BAD_RESPONSE", f"大模型返回格式异常：{e}")
+
+    raise LLMError("LLM_UNAVAILABLE", f"大模型暂时不可用（{last_err}），请稍后重试")

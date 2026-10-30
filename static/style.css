@@ -213,7 +213,7 @@ main { padding: 16px 24px; }
 .chat-input textarea {
   display: block;
   width: 100%;
-  padding: 12px 82px 46px 14px;  /* 右/下留出发送按钮区域 */
+  padding: 12px 142px 46px 14px;  /* 右侧留出 🎤 + 发送 两个按钮区域 */
   border: 1px solid var(--border);
   border-radius: 10px;
   font-size: 15px;
@@ -589,4 +589,29 @@ textarea:focus {
     animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;
   }
+}
+
+/* ---------- 语音（voice-3/4）：麦克风按钮 / 录音态 / 语音播报开关 ---------- */
+.chat-input .btn.mic {
+  right: 88px;            /* 发送按钮左侧（发送 right:14 宽约66 + 缝8） */
+  bottom: 14px;
+  padding: 8px 12px;
+  font-size: 16px;
+  line-height: 1;
+}
+.chat-input .btn.mic.recording {
+  background: #e5484d;
+  border-color: #e5484d;
+  color: #fff;
+  animation: micPulse 1s ease-in-out infinite;
+}
+@keyframes micPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(229, 72, 77, .45); }
+  50%      { box-shadow: 0 0 0 9px rgba(229, 72, 77, 0); }
+}
+#btn-voice.active { color: var(--primary); font-weight: 600; }
+@media (max-width: 640px) {
+  .chat-input textarea { padding-right: 116px; }
+  .chat-input .btn { padding: 7px 10px; font-size: 13px; }
+  .chat-input .btn.mic { right: 70px; padding: 7px 9px; font-size: 15px; }
 }
