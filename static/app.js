@@ -1853,10 +1853,10 @@ const call = {
   speaking: false, silentSince: 0, hiSince: 0,
   turn: 0, ctrl: null, sttCtrl: null,
   queue: [], pumping: false, stopPump: false, audio: null, resolvePlay: null,
-  full: "", cutIdx: 0, pending: "", confirm: null,
+  full: "", cutIdx: 0, pending: "", confirm: null, eagerDone: false,
 };
 const CALL_TH_SPEAK = 0.035;    // 闲时说话音量阈值（RMS）
-const CALL_SILENCE_MS = 1300;   // 停顿多久算说完一轮
+const CALL_SILENCE_MS = 900;    // 停顿多久算说完一轮（提速：1300→900，句中正常换气 <0.9s 不会截断）
 const CALL_TH_INT = 0.16;       // AI 说话期间插话阈值（远高于回声）
 const CALL_INT_HOLD_MS = 250;   // 插话需持续时长
 
@@ -1983,7 +1983,7 @@ function callAnswer(turn, text) {
   callLine("user", text);
   callSetState("thinking");
   call.full = ""; call.cutIdx = 0; call.pending = ""; call.confirm = null;
-  call.queue = []; call.stopPump = false;
+  call.queue = []; call.stopPump = false; call.eagerDone = false;  // 每轮首段重新抢跑
   $("call-confirm").classList.add("hidden");
   const ac = new AbortController();
   call.ctrl = ac;
@@ -2015,17 +2015,29 @@ function callAnswer(turn, text) {
   });
 }
 
-/* 增量切句：攒到句末标点（。！？!?；;…换行）就送朗读队列，让第一句尽快出声 */
+/* 增量切句：攒到句末标点（。！？!?；;…换行）就送朗读队列，让第一句尽快出声。
+   提速：每一轮回答的【首段】允许在逗号处抢切（≥6字），不用等整句句号
+   （首句常见 15~30 字，等句号要多等 0.5~1.5s 生成）；首段出声后恢复句号级，
+   保证后面朗读节奏完整不碎。 */
 function callFeed() {
   const cut = stripMarkers(call.full);
   if (cut.length <= call.cutIdx) return;
   call.pending += cut.slice(call.cutIdx);
   call.cutIdx = cut.length;
   for (;;) {
-    const m = call.pending.match(/[\s\S]*?[。！？!?；;…\n]/);
-    if (m && m[0].length >= 3) {
-      call.queue.push(m[0].trim());
-      call.pending = call.pending.slice(m[0].length);
+    // 首段抢跑：逗号级、且至少 6 字（防碎片）；首段出声后恢复句号级至少 3 字。
+    // 按位置扫标点：跳过太短的前缀标点，避免卡在第一个逗号前等后续增量。
+    const eager = !call.eagerDone;
+    const puncts = eager ? "。！？!?；;…，,\n" : "。！？!?；;…\n";
+    const minLen = eager ? 6 : 3;
+    let end = -1;
+    for (let i = minLen - 1; i < call.pending.length; i++) {
+      if (puncts.indexOf(call.pending[i]) >= 0) { end = i + 1; break; }
+    }
+    if (end > 0) {
+      call.queue.push(call.pending.slice(0, end).trim());
+      call.pending = call.pending.slice(end);
+      call.eagerDone = true;  // 只有首段抢跑，后续等句号
       callPump();
       if (!call.pending) break;
       continue;
@@ -2035,6 +2047,7 @@ function callFeed() {
   if (call.pending.length > 90) {  // 无句界长段强制切，避免一直不念
     call.queue.push(call.pending.slice(0, 60));
     call.pending = call.pending.slice(60);
+    call.eagerDone = true;
     callPump();
   }
 }
