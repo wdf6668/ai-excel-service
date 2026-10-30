@@ -507,8 +507,9 @@ textarea:focus {
 
 /* ---------- 手机端（≤640px）：单列聊天 + 文件栏改抽屉，只在手机宽度生效，桌面样式不动 ---------- */
 @media (max-width: 640px) {
-  /* 顶栏：☰ 呼出文件菜单；顶栏压在抽屉之上保证 ☰ 始终可点；账号名小字+省略号收纳 */
-  .topbar { position: relative; z-index: 85; padding: 8px 10px; }
+  /* 顶栏：☰ 呼出文件菜单；顶栏压在抽屉之上保证 ☰ 始终可点；账号名小字+省略号收纳。
+     sticky：滚走也留在视口顶，抽屉顶部让位高度（--topbar-h）始终对得上实际位置 */
+  .topbar { position: sticky; top: 0; z-index: 85; padding: 8px 10px; }
   #btn-menu { display: inline-flex; align-items: center; padding: 5px 10px; font-size: 16px; }
   .brand { gap: 8px; font-size: 15px; min-width: 0; }
   .brand-logo { width: 28px; height: 28px; font-size: 13px; }
@@ -539,7 +540,9 @@ textarea:focus {
     background: var(--card);
     border-right: 1px solid var(--border);
     box-shadow: 6px 0 26px rgba(0, 0, 0, .18);
-    padding: 64px 14px 14px;            /* 顶部让开顶栏 */
+    /* 顶部让开顶栏：让位高度由 JS 按顶栏实际高度写入 --topbar-h（窄屏顶栏按钮
+       文字换行会撑高，写死 64px 时第一个上传按钮会被客户名/顶栏压住点不了） */
+    padding: calc(var(--topbar-h, 64px) + 8px) 14px 14px;
     transform: translateX(-105%);
     transition: transform .2s ease;
     overflow-y: auto;

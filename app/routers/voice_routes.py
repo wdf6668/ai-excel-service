@@ -12,6 +12,7 @@ import gc
 import io
 import logging
 import os
+import re
 import threading
 import time
 
@@ -43,6 +44,12 @@ TTS_VOICES = (TTS_VOICE, "zh-CN-YunxiNeural", "zh-CN-YunyangNeural")
 
 # 简体提示词：whisper 不加会输出繁体；顺带把数字引导成阿拉伯数字（实测必加）
 _STT_PROMPT = "以下是普通话的简体中文句子，数字用阿拉伯数字。"
+
+# 幻觉过滤：短音频/静音段 whisper 会把 initial_prompt 原样“复读”当识别结果
+# （线上实锤：用户消息落库成「以下是普通话的简体中文句。」→ AI 才回“用普通话交流”）。
+# 命中提示词特征的句子整句丢弃；过滤后为空按“没听清”处理，绝不送给 AI。
+_PROMPT_LEAK = re.compile(r"[^。！？!?]*普通话的简体中文[^。！？!?]*[。！？!?]?")
+VAD_RETRY_MAX = 8   # 短于此秒数且 VAD 结果为空时，关 VAD 复识别一次（防“你好”被整段滤掉）
 
 _run_lock = threading.Lock()          # 串行化识别：控内存、控并发
 _model = None                         # 懒加载的 faster-whisper 模型
@@ -106,6 +113,17 @@ def _get_model():
     return _model
 
 
+def _recognize(model, audio, vad: bool) -> str:
+    """识别一段音频并滤掉提示词复读幻觉。vad=False 用于短音频空结果的兜底重识别。"""
+    segments, _info = model.transcribe(
+        audio, language="zh", beam_size=1, vad_filter=vad,
+        initial_prompt=_STT_PROMPT,
+    )
+    text = "".join(s.text for s in segments).strip()
+    text = _PROMPT_LEAK.sub("", text).strip(" \t。！？，,")
+    return text
+
+
 @router.post("/transcribe")
 def transcribe(file: UploadFile = File(...), user: dict = Depends(current_user)):
     """录音转文字：multipart 字段 file（浏览器 MediaRecorder 产物）。返回 {text}。"""
@@ -130,11 +148,13 @@ def transcribe(file: UploadFile = File(...), user: dict = Depends(current_user))
 
         t0 = time.time()
         model = _get_model()
-        segments, info = model.transcribe(
-            audio, language="zh", beam_size=1, vad_filter=True,
-            initial_prompt=_STT_PROMPT,
-        )
-        text = "".join(s.text for s in segments).strip()
+        text = _recognize(model, audio, vad=True)
+        if not text and duration <= VAD_RETRY_MAX:
+            # 短促语音（如“你好”）常被 VAD 整段滤掉：线上实测 0.9~1.4s 录音识别 0.01s 出字 0。
+            # 关掉 VAD 再识别一次（含幻觉过滤），拿不到就按“没听清”返回。
+            text = _recognize(model, audio, vad=False)
+            log.info("STT uid=%s 短音频(%.1fs) VAD 结果为空 → 关 VAD 重试出字 %d",
+                     user["id"], duration, len(text))
         log.info("STT uid=%s 录音 %.1fs → 识别 %.2fs 出字 %d",
                  user["id"], duration, time.time() - t0, len(text))
         if not text:

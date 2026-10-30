@@ -1689,8 +1689,18 @@ async function loadAdminUsers() {
 function initMobileMenu() {
   const btn = $("btn-menu"), mask = $("menu-mask");
   if (!btn) return;
-  btn.onclick = () => document.body.classList.toggle("menu-open");
+  // 抽屉顶部让位高度 = 顶栏实际高度（窄屏顶栏会被撑高，写死像素会遮住第一个上传按钮）
+  const syncTopbarH = () => {
+    const tb = document.querySelector(".topbar");
+    if (tb) document.body.style.setProperty("--topbar-h", tb.offsetHeight + "px");
+  };
+  btn.onclick = () => {
+    syncTopbarH();  // 开抽屉前量一次，保证内容起点一定在顶栏之下
+    document.body.classList.toggle("menu-open");
+  };
   if (mask) mask.onclick = () => document.body.classList.remove("menu-open");
+  window.addEventListener("resize", syncTopbarH);
+  syncTopbarH();
 }
 
 /* ---------- 语音（电脑/手机网页版通用）：🎤 录音→服务端识别→自动发送；🔊 回复朗读 ---------- */
