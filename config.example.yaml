@@ -1,0 +1,37 @@
+# ============================================================
+# AI Excel 计算服务 配置模板
+# 复制本文件为 config.yaml 后填写。config.yaml 不要提交到仓库。
+# ============================================================
+
+# ---------- 站点品牌（客户看到的界面，可随意改成自己的品牌） ----------
+site:
+  title: "智能表格助手"            # 浏览器标签标题
+  logo_text: "智算表格"            # 左上角 logo 文字（logo_text 与 logo_url 二选一）
+  logo_url: ""                    # logo 图片地址，留空则用文字
+  primary_color: "#2563eb"        # 主题色（按钮、链接等）
+  footer: "© 2026 表格智算 版权所有" # 页脚文案
+
+# ---------- LLM 大模型接口（OpenAI 兼容，DeepSeek/豆包/智谱等均支持） ----------
+llm:
+  # 运行模式：api=正式调用 / mock=固定回复测通路 / file=用本地脚本替代LLM（无Key离线验证全链路）
+  mode: "api"
+  api_base_url: ""                # 例如 https://api.deepseek.com/v1
+  model_name: ""                  # 例如 deepseek-chat
+  api_key: ""                     # 留空则前端提示"未配置"（也可用环境变量 LLM_API_KEY 覆盖，避免落盘）
+  timeout: 120                    # 单次调用超时（秒）
+  max_tokens: 4096
+  mock_script_path: ""            # mode=file 时：本地 Python 脚本路径（替代 LLM 生成的代码）
+
+# ---------- 服务器 ----------
+server:
+  host: "127.0.0.1"
+  port: 8000
+  max_upload_mb: 10               # 上传大小上限
+  session_secure: false           # 上线走 HTTPS 后改为 true（Cookie 仅 HTTPS 传输）
+  exec_timeout_sec: 120           # 生成代码的子进程执行超时
+  # 注册收口（收费服务上线务必设为 invite 或 closed，防止陌生人自行开户）：
+  #   open   = 自由注册（默认，本地演示用）
+  #   invite = 需要邀请码（配合 invite_code；也可用环境变量 INVITE_CODE 传入，避免落盘）
+  #   closed = 关闭注册（由管理员后台手动开通/邀请）
+  register_mode: "open"
+  invite_code: ""                 # register_mode=invite 时的有效邀请码

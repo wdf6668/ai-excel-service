@@ -1,0 +1,592 @@
+/* 色板：浅灰工作区 + 纯白面板 + 聊天灰底，微信式明暗分明。
+   全站唯一的彩色是品牌主色 --primary（后台配置注入、客户可改），
+   强调一律写“主色文字/主色实底”，换任何主色都不会错配。 */
+:root {
+  --primary: #2563eb;
+  --bg: #f2f3f5;         /* 工作区浅灰：白卡与聊天灰底都有了参照，明暗分明 */
+  --card: #ffffff;
+  --chat-bg: #ebedf0;    /* 聊天记录区灰底（微信式）：白色 AI 气泡被衬出来 */
+  --text: #191f2c;
+  --muted: #737b8a;
+  --border: #e4e7ec;
+  --danger: #dc2626;
+  --ok: #16a34a;
+  --shadow-panel: 0 1px 2px rgba(16, 24, 40, .05), 0 12px 28px -22px rgba(16, 24, 40, .28);
+  --shadow-pop: 0 4px 24px -6px rgba(16, 24, 40, .16), 0 32px 64px -32px rgba(16, 24, 40, .35);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "Microsoft YaHei", "PingFang SC", -apple-system, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); font-size: 13px; margin-top: 8px; }
+
+/* ---------- 按钮 ---------- */
+.btn {
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+  padding: 8px 16px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 14px;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease,
+              box-shadow .15s ease, transform .1s ease;
+}
+.btn:hover { background: #fafbfc; border-color: #cdd4de; }
+.btn:active { transform: translateY(1px); }
+.btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.btn.primary {
+  background: var(--primary); border-color: var(--primary); color: #fff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .12);
+}
+.btn.primary:hover {
+  background: var(--primary); border-color: var(--primary);
+  box-shadow: 0 6px 14px -8px rgba(16, 24, 40, .55);
+}
+.btn.primary:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
+.btn.ghost { background: transparent; border-color: transparent; }
+.btn.ghost:hover { background: rgba(16, 24, 40, .06); border-color: transparent; }
+.btn.block { width: 100%; margin-top: 10px; }
+.btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+.btn.danger { color: var(--danger); }
+.btn.danger:hover { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+
+/* ---------- 登录 ---------- */
+/* 登录页：浅灰底 + 纯白卡片，微信式干净，不加任何底纹装饰 */
+.auth-wrap {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  background: var(--bg);
+}
+.auth-card {
+  background: var(--card); padding: 34px 36px 30px; border-radius: 12px;
+  border: 1px solid var(--border);
+  width: 360px; box-shadow: var(--shadow-pop);
+}
+.auth-logo { font-size: 26px; font-weight: 700; text-align: center; color: var(--primary); margin-bottom: 18px; letter-spacing: .04em; }
+.auth-tabs { display: flex; border-bottom: 1px solid var(--border); margin-bottom: 18px; }
+.auth-tab {
+  flex: 1; background: none; border: none; padding: 10px; font-size: 15px;
+  color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent;
+}
+.auth-tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+#auth-form label { display: block; font-size: 14px; margin-bottom: 14px; color: var(--muted); }
+#auth-form input {
+  display: block; width: 100%; margin-top: 6px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 8px; font-size: 14px;
+  background: #fff; transition: border-color .15s ease, box-shadow .15s ease;
+}
+#auth-form input:focus {
+  border-color: var(--primary); outline: none;
+  box-shadow: 0 0 0 3px rgba(16, 24, 40, .07);
+}
+.auth-msg { color: var(--danger); font-size: 13px; min-height: 18px; text-align: center; }
+
+/* ---------- 顶栏 ---------- */
+/* 亮得干净：纯白 + 一条发丝线，不加投影 */
+.topbar {
+  display: flex; justify-content: space-between; align-items: center;
+  background: var(--card); padding: 12px 24px; border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 700; }
+.brand-logo { display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; border-radius: 8px; background: var(--primary); color: #fff;
+  font-size: 15px; overflow: hidden; }
+.brand-logo img { width: 100%; height: 100%; object-fit: cover; }
+.topbar-right { display: flex; align-items: center; gap: 12px; }
+.user-name { font-size: 14px; color: var(--muted); }
+
+.banner {
+  background: #fef3c7; color: #92400e; padding: 8px 24px; font-size: 13px;
+  border-bottom: 1px solid #fde68a;
+}
+
+/* 手机端 ☰ 呼出按钮与抽屉遮罩：默认隐藏，仅 ≤640px 手机断点内显示 */
+#btn-menu, #menu-mask { display: none; }
+
+/* ---------- 标签页 ---------- */
+/* 导航条与顶栏连成一条白色仪表带；激活项=主色文字+底部 2px 指示线（inset 阴影，
+   不占高度——下方 #view-chat 的高度计算依赖导航条现有尺寸，绝不能改行高）。 */
+.tabs { display: flex; gap: 4px; padding: 10px 24px 0; background: var(--card); }
+.tab {
+  background: none; border: none; padding: 10px 18px; font-size: 14px; cursor: pointer;
+  color: var(--muted); border-radius: 8px 8px 0 0;
+  /* 固定页签永不换行/不被压缩：会话标签多了也不把“使用记录/管理”挤成竖排中文，
+     横向空间不够由中间的会话标签条自己滚动（min-width:0 + overflow-x） */
+  white-space: nowrap; flex-shrink: 0;
+  transition: color .15s ease, background-color .15s ease;
+}
+.tab:hover { color: var(--text); }
+.tab.active {
+  background: none; color: var(--primary); font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--primary);
+}
+
+/* 顶部“＋ 新会话”（主“会话”右侧，虚线强调，悬停填充） */
+#btn-new-conv { color: var(--primary); font-weight: 600; padding: 10px 12px; }
+#btn-new-conv:hover { background: var(--primary); color: #fff; }
+
+/* 会话标签（主“会话”右侧动态生成，可关闭）：中性灰，不带蓝调 */
+.session-tabs { display: flex; gap: 4px; align-items: stretch; min-width: 0; overflow-x: auto; }
+.session-tab {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 10px 8px 10px 14px; font-size: 14px; cursor: pointer;
+  color: var(--muted); border-radius: 8px 8px 0 0;
+  background: #f2f3f5; border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  transition: color .15s ease, background-color .15s ease;
+}
+.session-tab:hover { color: var(--primary); background: #e9ebee; }
+.session-tab.active {
+  background: var(--card); color: var(--primary); font-weight: 600;
+  border-bottom-color: var(--primary);
+}
+.session-tab-close {
+  border: none; background: none; cursor: pointer;
+  width: 18px; height: 18px; line-height: 16px; padding: 0;
+  border-radius: 50%; font-size: 14px; color: var(--muted);
+}
+.session-tab-close:hover { background: #e2e8f0; color: var(--danger); }
+main { padding: 16px 24px; }
+.view { animation: fade .15s ease; }
+@keyframes fade { from { opacity: .3 } to { opacity: 1 } }
+
+/* ---------- 聊天（左侧合并栏 + 右侧聊天） ---------- */
+#view-chat { display: flex; gap: 16px; height: calc(100vh - 190px); }
+.sidebar {
+  width: 300px; flex-shrink: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 12px; padding-right: 2px;
+}
+.side-card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px 14px 16px;
+}
+.side-head { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+.side-head .muted { font-weight: 400; font-size: 12px; }
+
+/* 文件槽位 */
+.slot-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.slot-row {
+  border: 1px dashed var(--border); border-radius: 8px; padding: 8px 10px;
+  background: #f7f8fa;
+}
+.slot-row.err { border-color: #fecaca; background: #fef2f2; }
+.slot-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+/* 槽位序号：主色实底 + 白字（是真序列才用序号），客户换主色自动跟随 */
+.slot-no {
+  font-size: 12px; font-weight: 600; color: #fff;
+  background: var(--primary); padding: 2px 8px; border-radius: 999px;
+}
+.slot-row input[type="file"] { width: 100%; font-size: 12px; }
+.slot-status { margin-top: 4px; font-size: 12px; word-break: break-all; }
+.slot-row.err .slot-status { color: var(--danger); }
+
+/* 聊天面板（微信式主次分明）：记录区灰底衬白色气泡，输入区亮白 */
+.chat-panel {
+  flex: 1; background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: var(--shadow-panel);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.chat-messages { flex: 1; overflow-y: auto; padding: 18px 18px; background: var(--chat-bg); }
+.msg { display: flex; margin-bottom: 16px; }
+.msg.user { justify-content: flex-end; }
+.bubble {
+  max-width: 84%; padding: 10px 14px; border-radius: 10px; font-size: 14px;
+  line-height: 1.65; white-space: pre-wrap; word-break: break-word;
+  background: #fff; border: 1px solid rgba(15, 23, 42, .06);
+  box-shadow: 0 1px 1px rgba(16, 24, 40, .04);
+}
+/* AI 回复已渲染成 HTML 段落：pre-wrap 会把标签间换行再渲染一遍 → 每行间隔翻倍 */
+.msg.assistant .bubble { white-space: normal; border-top-left-radius: 4px; }  /* 发话角收小，一眼分清谁在说 */
+.msg.user .bubble {
+  background: var(--primary); color: #fff;
+  border-color: transparent; border-top-right-radius: 4px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .15);
+}
+.msg.error .bubble { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
+.msg.thinking .bubble { color: var(--muted); font-style: italic; }
+/* Trae 式输入区：多行输入框撑满，发送按钮固定在输入框内部右下角 */
+.chat-input { position: relative; padding: 12px; border-top: 1px solid var(--border); background: var(--card); }
+.chat-input textarea {
+  display: block;
+  width: 100%;
+  padding: 12px 82px 46px 14px;  /* 右/下留出发送按钮区域 */
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 15px;
+  line-height: 1.45;
+  font-family: inherit;
+  resize: none;
+  overflow-y: auto;
+  max-height: 170px;
+  outline: none;
+  background: #fff;
+}
+.chat-input textarea { transition: border-color .15s ease, box-shadow .15s ease; }
+.chat-input textarea:focus {
+  border-color: var(--primary); box-shadow: 0 0 0 3px rgba(16, 24, 40, .07);
+}
+.chat-input .btn {
+  position: absolute;
+  right: 14px;   /* 贴着输入框右下角（容器 padding 12 + 2px 缝） */
+  bottom: 14px;
+  padding: 8px 18px;
+  font-size: 14px;
+}
+
+/* ---------- 文件处理 ---------- */
+.file-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+  padding: 18px 20px;
+}
+.card h3 { margin: 6px 0 10px; font-size: 15px; font-weight: 600; }
+.card h3:not(:first-child) { margin-top: 20px; }
+textarea {
+  width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  font-size: 14px; font-family: inherit; resize: vertical;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+textarea:focus {
+  border-color: var(--primary); outline: none;
+  box-shadow: 0 0 0 3px rgba(16, 24, 40, .07);
+}
+.inspect {
+  background: #f7f8fa; border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px; font-size: 13px; margin-top: 10px; max-height: 220px; overflow-y: auto;
+  white-space: pre-wrap;
+}
+/* 需求确认框（聊天内，唯一确认入口）：与聊天输入框同宽，输入区更高，
+   按钮固定在框内右下角（像聊天框的发送键）：左「取消」右「确认开始处理」 */
+.confirm-wrap { display: block; }
+.confirm-card {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 14px 54px;
+  border-radius: 12px;
+  background: var(--card); border: 1px solid var(--primary);
+  box-shadow: 0 10px 26px -20px rgba(16, 24, 40, .5);   /* 关键决策点，轻微抬起 */
+}
+.confirm-title { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+.confirm-text {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 130px;          /* 比聊天输入框的常态更高，方便看/改完整需求 */
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 15px;
+  line-height: 1.45;
+  font-family: inherit;
+  resize: vertical;
+  outline: none;
+  background: var(--bg);
+}
+.confirm-text:focus { border-color: var(--primary); }
+.confirm-actions {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;               /* 右下角，和聊天输入框里发送键的位置一致 */
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.confirm-actions .btn { padding: 8px 18px; font-size: 14px; }
+.result-card {
+  max-width: 480px; padding: 12px 14px; border-radius: 12px;
+  background: var(--card); border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);   /* 成果卡：主色书脊，任何品牌色都成立 */
+}
+.result-summary { font-size: 14px; line-height: 1.6; white-space: pre-wrap; }
+.result-card .btn { margin-top: 10px; margin-right: 8px; }
+.file-list { max-height: 460px; overflow-y: auto; }
+/* 数据备份卡：两个备份按钮一行 + 备份文件列表 */
+.backup-actions { display: flex; gap: 10px; margin-bottom: 6px; }
+.backup-list { max-height: 320px; overflow-y: auto; }
+/* 文件条目两行布局：第1行文件名独占整行可换行（显示完整），
+   第2行徽标 + 体积 + 操作按钮；窄侧栏时按钮自动换行不挤压文件名 */
+.file-item {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  padding: 9px 6px; border-bottom: 1px solid var(--border); font-size: 13px;
+  transition: background-color .15s ease;
+}
+.file-item:hover { background: #f7f8fa; }
+.file-item .name {
+  order: -1; flex: 1 1 100%;
+  white-space: normal; overflow: visible; text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+.file-item .kind {
+  font-size: 11px; padding: 2px 6px; border-radius: 4px;
+  background: #eceef1; color: #475467; flex-shrink: 0;
+}
+.file-item .kind.output { background: #dcfce7; color: #166534; }
+.file-actions { display: flex; gap: 6px; flex-shrink: 0; margin-left: auto; }
+
+/* ---------- 使用记录（按天） ---------- */
+.record-day { border-bottom: 1px solid var(--border); padding: 8px 4px; }
+.record-day summary { cursor: pointer; font-size: 14px; padding: 6px 2px; transition: color .15s ease; }
+.record-day summary:hover { color: var(--primary); }
+.record-day summary .muted { margin-left: 8px; }
+.record-body { padding: 6px 4px 12px 16px; }
+.record-conv { margin-bottom: 14px; }
+.record-conv-title { font-size: 13px; font-weight: 600; margin: 8px 0 6px; }
+.record-msg {
+  display: flex; gap: 8px; align-items: baseline; font-size: 13px;
+  padding: 5px 8px; border-radius: 6px; margin-bottom: 4px; background: #f7f8fa;
+}
+.record-msg.user { background: #eceef1; border-left: 2px solid var(--primary); }  /* 主色书脊=“我说的话”，任何品牌色都成立 */
+.record-msg .who { flex-shrink: 0; font-size: 12px; color: var(--primary); font-weight: 600; }
+.record-msg .txt { flex: 1; white-space: pre-wrap; word-break: break-word; }
+.record-file {
+  display: flex; align-items: center; gap: 8px; font-size: 13px;
+  padding: 6px 8px; border-bottom: 1px dashed var(--border);
+}
+.record-file .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.record-file .kind {
+  font-size: 11px; padding: 2px 6px; border-radius: 4px;
+  background: #eceef1; color: #475467; flex-shrink: 0;
+}
+.record-file .kind.output { background: #dcfce7; color: #166534; }
+
+/* ---------- 兼容旧 usage 表（已并入按天记录，保留样式类） ---------- */
+.usage-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.usage-table th, .usage-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.usage-table th { color: var(--muted); font-weight: 600; }
+
+/* ---------- 管理后台 ---------- */
+/* 数字用等宽数位（表格的本行习惯）：用量/限额列上下对齐成列 */
+.admin-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+.admin-table th, .admin-table td {
+  text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.admin-table th { color: var(--muted); font-weight: 600; border-bottom-color: #d5dbe4; }
+.admin-table tbody tr { transition: background-color .15s ease; }
+.admin-table tbody tr:hover { background: #f7f8fa; }
+.admin-table td:first-child { word-break: break-all; }
+.admin-row-disabled { background: #fef2f2; }
+.admin-warn { color: var(--danger); font-weight: 600; }
+.admin-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.admin-llm-select {
+  font-size: 13px; padding: 3px 4px; border: 1px solid var(--border);
+  border-radius: 6px; background: #fff; color: inherit;
+}
+/* TOKEN 用量/限额：用量文本 + 限额输入 + 设定/清零 */
+.admin-token-cell { white-space: nowrap; }
+.admin-token-edit { display: inline-flex; gap: 4px; margin-left: 6px; align-items: center; }
+.admin-token-edit input {
+  width: 82px; padding: 2px 6px; font-size: 12px;
+  border: 1px solid var(--border); border-radius: 6px; color: inherit; background: #fff;
+}
+.admin-token-edit .btn { padding: 2px 7px; font-size: 12px; }
+.llm-form { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+.llm-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.llm-field input {
+  min-width: 220px; padding: 7px 9px; border: 1px solid var(--border);
+  border-radius: 8px; font-size: 13px; color: inherit; background: #fff;
+}
+/* 密钥「眼睛」：输入框 + 右侧显示/隐藏按钮 */
+.key-wrap { position: relative; display: block; }
+.key-wrap input { width: 100%; padding-right: 32px; box-sizing: border-box; }
+.eye-btn {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  border: none; background: none; cursor: pointer; font-size: 15px;
+  line-height: 1; padding: 2px; color: var(--muted);
+}
+.eye-btn:hover { color: var(--text); }
+#admin-llm > .muted { margin-top: 8px; }
+
+/* 单独 API 配置弹窗 */
+.modal-mask {
+  position: fixed; inset: 0; background: rgba(17, 24, 39, .5);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  display: flex; align-items: center; justify-content: center; z-index: 90;
+}
+.modal-box {
+  background: var(--card); color: var(--text); border-radius: 16px; padding: 20px 22px;
+  width: min(440px, calc(100vw - 32px)); box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.modal-box h4 { margin: 0; font-size: 16px; }
+.modal-box .llm-field input { min-width: 0; width: 100%; box-sizing: border-box; }
+.modal-box .muted { margin: 0; font-size: 12px; line-height: 1.5; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 2px; }
+.modal-actions .btn:disabled { opacity: .55; cursor: not-allowed; }
+/* 重置密码结果回显：醒目密码 + 紧凑按钮（取消/生成靠左，确认靠右） */
+.reset-pwd {
+  font-family: Consolas, monospace; font-size: 18px; font-weight: 700;
+  color: var(--primary); background: #f6f8fa; border: 1px dashed var(--primary);
+  padding: 8px 12px; border-radius: 8px; margin: 8px 0; word-break: break-all;
+  user-select: all;
+}
+#reset-form .modal-actions #reset-gen { margin-right: auto; }
+
+/* 文件预览弹窗：宽表只读表格，表头吸顶，列类型小字 */
+.preview-box { width: min(920px, calc(100vw - 32px)); }
+.pv-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.pv-tab {
+  border: 1px solid var(--border); background: #fff; color: var(--text);
+  padding: 4px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  transition: color .15s ease, border-color .15s ease, background-color .15s ease;
+}
+.pv-tab:hover { border-color: var(--primary); color: var(--primary); }
+.pv-tab.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+#pv-meta { margin: 0; white-space: pre-line; }
+.pv-scroll {
+  max-height: min(60vh, 520px); overflow: auto;
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.pv-scroll table { border-collapse: collapse; width: 100%; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.pv-scroll th, .pv-scroll td {
+  border-bottom: 1px solid var(--border); border-right: 1px solid var(--border);
+  padding: 6px 10px; text-align: left; max-width: 300px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pv-scroll thead th {
+  position: sticky; top: 0; background: #f5f6f8; z-index: 1;
+  font-size: 12px; color: var(--text);
+}
+.pv-scroll thead th i {
+  display: block; font-style: normal; font-weight: 400;
+  font-size: 10px; color: var(--muted); margin-top: 2px;
+}
+.pv-scroll tbody tr:hover { background: #f5f6f8; }
+
+/* ---------- 其他 ---------- */
+.footer { text-align: center; color: var(--muted); font-size: 12px; padding: 14px; }
+.toast {
+  position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+  background: #111827; color: #fff; padding: 10px 18px; border-radius: 10px;
+  font-size: 14px; z-index: 99; max-width: 80vw;
+  box-shadow: 0 10px 30px -12px rgba(16, 24, 40, .5);
+}
+.toast.error { background: var(--danger); }
+
+/* ---------- 助手消息 Markdown 渲染 ---------- */
+.bubble h4, .bubble h5 { margin: 8px 0 4px; line-height: 1.4; }
+.bubble h4 { font-size: 15px; }
+.bubble h5 { font-size: 14px; }
+.bubble p { margin: 4px 0; }
+.bubble ul, .bubble ol { margin: 4px 0; padding-left: 20px; }
+.bubble li { margin: 2px 0; }
+.bubble code {
+  background: rgba(17, 24, 39, .07); padding: 1px 5px;
+  border-radius: 4px; font-size: 12.5px; word-break: break-all;
+}
+.bubble pre {
+  background: #1f2937; color: #e5e7eb; padding: 10px 12px;
+  border-radius: 8px; overflow-x: auto; margin: 6px 0; max-width: 100%;
+}
+.bubble pre code { background: none; padding: 0; color: inherit; font-size: 12px; }
+.bubble table {
+  border-collapse: collapse; margin: 6px 0; font-size: 12.5px;
+  display: block; overflow-x: auto; max-width: 100%;
+}
+.bubble th, .bubble td {
+  border: 1px solid var(--border, #e5e7eb); padding: 4px 8px;
+  text-align: left; white-space: nowrap;
+}
+.bubble th { background: #f2f3f5; }
+
+/* 窄窗口（如 Trae 内嵌预览）：保持 Trae 式左右布局——左侧文件栏 + 右侧聊天，只收窄左栏 */
+@media (max-width: 860px) {
+  .topbar { padding: 10px 12px; }
+  .banner { padding: 6px 12px; }
+  .tabs { padding: 8px 12px 0; }
+  main { padding: 12px; }
+  #view-chat { gap: 12px; height: calc(100vh - 172px); min-height: 440px; }
+  .sidebar { width: 196px; }
+}
+
+/* ---------- 手机端（≤640px）：单列聊天 + 文件栏改抽屉，只在手机宽度生效，桌面样式不动 ---------- */
+@media (max-width: 640px) {
+  /* 顶栏：☰ 呼出文件菜单；顶栏压在抽屉之上保证 ☰ 始终可点；账号名小字+省略号收纳 */
+  .topbar { position: relative; z-index: 85; padding: 8px 10px; }
+  #btn-menu { display: inline-flex; align-items: center; padding: 5px 10px; font-size: 16px; }
+  .brand { gap: 8px; font-size: 15px; min-width: 0; }
+  .brand-logo { width: 28px; height: 28px; font-size: 13px; }
+  /* 账号信息保留在顶栏：小字号 + 超长省略号，不挤爆其他按钮 */
+  .topbar-right { gap: 6px; flex-shrink: 0; }
+  .user-name { font-size: 12px; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #brand-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .topbar-right .btn { padding: 6px 10px; font-size: 13px; }
+
+  /* 导航条紧凑，会话标签横滑不换行撑爆 */
+  .tabs { padding: 6px 8px 0; }
+  .tab { padding: 8px 10px; font-size: 13px; }
+  #btn-new-conv { padding: 8px 10px; }
+  main { padding: 10px; }
+  .footer { padding: 10px; font-size: 11px; }
+
+  /* 聊天区占满整屏（dvh 随浏览器地址栏动态收高，避免底栏被挡） */
+  #view-chat {
+    height: calc(100vh - 156px);
+    height: calc(100dvh - 156px);
+    min-height: 260px;
+  }
+
+  /* 文件栏：固定左侧抽屉（不占版面），☰ 呼出/遮罩收起 */
+  .sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 80;
+    width: min(320px, 86vw);
+    background: var(--card);
+    border-right: 1px solid var(--border);
+    box-shadow: 6px 0 26px rgba(0, 0, 0, .18);
+    padding: 64px 14px 14px;            /* 顶部让开顶栏 */
+    transform: translateX(-105%);
+    transition: transform .2s ease;
+    overflow-y: auto;
+  }
+  body.menu-open .sidebar { transform: none; }
+  #menu-mask {
+    position: fixed; inset: 0; z-index: 70;
+    background: rgba(17, 24, 39, .45);
+    display: none;
+  }
+  body.menu-open #menu-mask { display: block; }
+
+  /* 登录卡贴合屏宽 */
+  .auth-card { width: calc(100vw - 28px); padding: 26px 20px; }
+
+  /* 后台宽表格在卡片内横滑，不把整页挤变形；备份按钮组可换行 */
+  .card { overflow-x: auto; }
+  .backup-actions { flex-wrap: wrap; }
+}
+
+/* ---------- 全局收尾：键盘焦点、减少动效、滚动条 ---------- */
+/* 键盘可达：Tab 导航时任何可聚焦控件都有清晰的品牌色焦点框（鼠标点击不显示） */
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+::selection { background: rgba(16, 23, 42, .16); }
+/* 细滚动条：滚动容器内不占宽，滚动条本身更好看 */
+.sidebar, .chat-messages, .file-list, .backup-list, .session-tabs {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd3dd transparent;
+}
+.sidebar::-webkit-scrollbar, .chat-messages::-webkit-scrollbar,
+.file-list::-webkit-scrollbar, .backup-list::-webkit-scrollbar { width: 8px; height: 8px; }
+.sidebar::-webkit-scrollbar-thumb, .chat-messages::-webkit-scrollbar-thumb,
+.file-list::-webkit-scrollbar-thumb, .backup-list::-webkit-scrollbar-thumb {
+  background: #cbd3dd; border-radius: 8px;
+}
+.sidebar::-webkit-scrollbar-thumb:hover, .chat-messages::-webkit-scrollbar-thumb:hover,
+.file-list::-webkit-scrollbar-thumb:hover, .backup-list::-webkit-scrollbar-thumb:hover {
+  background: #aab4c2;
+}
+.session-tabs::-webkit-scrollbar { height: 6px; }
+.session-tabs::-webkit-scrollbar-thumb { background: #cbd3dd; border-radius: 6px; }
+
+/* 尊重系统“减少动态效果”设置：动画/过渡降到即时（抽屉与视图切换仍正常，只是不动画） */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}

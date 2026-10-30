@@ -1,0 +1,25 @@
+[Unit]
+Description=AI Excel Calculation Service
+After=network.target
+
+[Service]
+# 务必使用专用非 root 用户（示例用户需先创建：useradd -r -m aiexcel）
+User=aiexcel
+Group=aiexcel
+WorkingDirectory=/opt/ai-excel-service
+# 生产建议使用项目内 venv，保证依赖自包含
+ExecStart=/opt/ai-excel-service/.venv/bin/python run.py
+Restart=always
+RestartSec=3
+# 环境变量可覆盖 config.yaml（如 LLM_API_KEY，可避免密钥落盘）
+# Environment=LLM_API_KEY=sk-xxxx
+# Environment=LLM_MODE=api
+
+# 基础加固（生成代码子进程也受此限制）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

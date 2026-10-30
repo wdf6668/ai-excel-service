@@ -1,0 +1,1650 @@
+/* 前端逻辑：认证、聊天、文件槽位（多文件）、处理（多输出）、按天使用记录。
+   统一 {ok, error} 分支，永不白屏。 */
+"use strict";
+
+const state = {
+  branding: null,
+  user: null,
+  convId: null,
+  slots: [],       // [{id, fileId, name, status, error}] 文件槽位，可动态增删
+  slotSeq: 0,
+  busy: false,
+  sessionTabs: [], // [{id, convId, label}] 顶部“会话N”标签
+  sessionSeq: 0,   // 会话标签编号（递增）
+  activeTabId: null, // 当前激活的会话标签（null = 主“会话”视图）
+  view: "chat",      // 当前视图：chat / usage（用于顶部高亮互斥）
+};
+
+/* ---------- 基础工具 ---------- */
+function $(id) { return document.getElementById(id); }
+
+function toast(msg, isError) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.toggle("error", !!isError);
+  el.classList.remove("hidden");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.add("hidden"), 3500);
+}
+
+async function api(path, opts = {}) {
+  const init = { headers: {}, ...opts };
+  if (init.body && !(init.body instanceof FormData)) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(init.body);
+  }
+  let resp;
+  try {
+    resp = await fetch(path, init);
+  } catch (e) {
+    toast("网络错误，请检查连接后重试", true);
+    throw e;
+  }
+  let data = null;
+  try { data = await resp.json(); } catch (e) { /* 非 JSON → 下面统一处理 */ }
+
+  if (!data || data.ok !== true) {
+    if (resp.status === 401 && path !== "/api/auth/me") {
+      showAuth();
+      toast("登录已过期，请重新登录", true);
+    }
+    const message = (data && data.error && data.error.message) || `请求失败（${resp.status}）`;
+    const err = new Error(message);
+    err.code = data && data.error && data.error.code;
+    err.detail = data && data.error && data.error.detail;
+    throw err;
+  }
+  return data;
+}
+
+/* ---------- 品牌 ---------- */
+function applyBranding(b) {
+  state.branding = b;
+  document.title = b.title || "智能表格助手";
+  $("brand-title").textContent = b.title || "";
+  $("auth-logo").textContent = b.logo_text || b.title || "";
+  const logo = b.logo_url
+    ? `<img src="${b.logo_url}" alt="logo">`
+    : (b.logo_text || "AI").slice(0, 2);
+  $("brand-logo").innerHTML = logo;
+  if (b.primary_color) document.documentElement.style.setProperty("--primary", b.primary_color);
+  $("footer").textContent = b.footer || "";
+  const showBanner = b.llm_mode === "api" && !b.llm_configured;
+  $("llm-banner").classList.toggle("hidden", !showBanner);
+  // 注册收口：closed 模式整个注册入口隐藏
+  const regTab = document.querySelector('.auth-tab[data-tab="register"]');
+  if (regTab) regTab.classList.toggle("hidden", (b.register_mode || "open") === "closed");
+}
+
+/* ---------- 视图切换 ---------- */
+function showAuth() {
+  $("auth-view").classList.remove("hidden");
+  $("app-view").classList.add("hidden");
+  state.user = null;
+}
+
+/* 刷新/重新登录后从后端恢复会话标签。
+   消息、文件本就存在服务端数据库，刷新只丢前端标签条；这里拉回来按旧→新排列，
+   停在主“会话”视图（不自动进任何会话），点哪个标签进哪个会话。 */
+async function restoreSessionTabs() {
+  try {
+    const data = await api("/api/conversations");
+    const convs = (data.conversations || []).slice().reverse(); // 服务端新→旧，标签要旧→新
+    state.sessionTabs = [];
+    state.sessionSeq = 0;
+    convs.forEach(c => {
+      const seq = ++state.sessionSeq;
+      const raw = String(c.title || "").trim();
+      state.sessionTabs.push({
+        id: "st-" + seq,
+        convId: c.id,
+        label: (!raw || raw === "新会话") ? ("会话" + seq) : raw.slice(0, 24),
+        auto: !raw || raw === "新会话",  // 未命名过的会话，首条消息仍可自动生成名
+      });
+    });
+    state.activeTabId = null;
+    state.convId = null;      // 主视图：文件列表显示全部
+    renderSessionTabs();
+    switchView("chat");
+  } catch (e) { /* 兜底：恢复失败不影响正常使用 */ }
+}
+
+async function showApp(user) {
+  state.user = user;
+  $("auth-view").classList.add("hidden");
+  $("app-view").classList.remove("hidden");
+  $("user-name").textContent = user.username;
+  // 管理入口仅对管理员显示
+  $("tab-admin").classList.toggle("hidden", user.role !== "admin");
+  if (!state.slots.length) addSlot();  // 至少一个上传位置
+  await restoreSessionTabs();  // 刷新后把已有会话标签恢复出来
+  await loadFiles();
+}
+
+function switchView(name) {
+  state.view = name;  // 记录当前视图，供会话标签高亮互斥判断
+  document.querySelectorAll(".tab").forEach(t => {
+    // 主“会话”tab：仅在聊天视图且没有激活会话标签时高亮（点使用记录时也熄灭）
+    if (t.dataset.view === "chat") t.classList.toggle("active", name === "chat" && !state.activeTabId);
+    else t.classList.toggle("active", t.dataset.view === name);
+  });
+  ["chat", "usage", "admin"].forEach(v => $("view-" + v).classList.toggle("hidden", v !== name));
+  renderSessionTabs();  // 使用记录视图下熄灭所有会话标签
+  if (name === "usage") loadRecords();
+  if (name === "admin") { loadAdminLLM(); loadAdminRegister(); loadAdminBackup(); loadAdminUsers(); }
+}
+
+/* ---------- 认证 ---------- */
+let authMode = "login";
+
+function setAuthMode(mode) {
+  authMode = mode;
+  document.querySelectorAll(".auth-tab").forEach(t => t.classList.toggle("active", t.dataset.tab === mode));
+  $("auth-submit").textContent = mode === "login" ? "登录" : "注册";
+  $("auth-msg").textContent = "";
+  // 注册收口：closed 隐藏注册入口提示；invite 显示邀请码输入框
+  const rmode = (state.branding && state.branding.register_mode) || "open";
+  $("auth-invite-wrap").classList.toggle("hidden", !(mode === "register" && rmode === "invite"));
+}
+
+async function initAuth() {
+  document.querySelectorAll(".auth-tab").forEach(t =>
+    t.addEventListener("click", () => setAuthMode(t.dataset.tab)));
+
+  $("auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = $("auth-username").value.trim();
+    const password = $("auth-password").value;
+    const body = { username, password };
+    if (authMode === "register") {
+      const code = ($("auth-invite").value || "").trim();
+      if (code) body.invite_code = code;
+    }
+    try {
+      const data = await api(`/api/auth/${authMode}`, {
+        method: "POST",
+        body,
+      });
+      await showApp(data.user);
+      $("auth-password").value = "";
+    } catch (err) {
+      $("auth-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-logout").addEventListener("click", async () => {
+    try { await api("/api/auth/logout", { method: "POST" }); } catch (e) { /* 兜底：本地也退出 */ }
+    showAuth();
+  });
+
+  initChangePwd();
+}
+
+/* ---------- 修改我的密码（顶栏入口，管理员与客户同用，需验原密码） ---------- */
+function initChangePwd() {
+  const mask = $("chpwd-modal");
+  if (!mask) return;
+  const save = $("chpwd-save");
+  $("btn-chpwd").onclick = () => {
+    $("chpwd-old").value = ""; $("chpwd-new").value = ""; $("chpwd-new2").value = "";
+    save.disabled = false;
+    mask.classList.remove("hidden");
+  };
+  $("chpwd-cancel").onclick = () => mask.classList.add("hidden");
+  save.onclick = async () => {
+    const oldPwd = $("chpwd-old").value;
+    const newPwd = $("chpwd-new").value;
+    if (newPwd.length < 6) { toast("新密码至少 6 位", true); return; }
+    if (newPwd !== $("chpwd-new2").value) { toast("两次输入的新密码不一致", true); return; }
+    save.disabled = true;  // 防连点
+    try {
+      await api("/api/auth/password", {
+        method: "POST",
+        body: { old_password: oldPwd, new_password: newPwd },
+      });
+      toast("密码修改成功，下次登录请使用新密码");
+      mask.classList.add("hidden");
+    } catch (err) { toast(err.message, true); save.disabled = false; }
+  };
+}
+
+/* ---------- 会话标签（顶部：会话 / ＋新会话 / 会话1 / 会话2 …，可关闭、可改名） ---------- */
+function renderSessionTabs() {
+  const box = $("session-tabs");
+  if (!box) return;
+  box.innerHTML = "";
+  state.sessionTabs.forEach(t => {
+    const span = document.createElement("span");
+    const active = state.view === "chat" && t.id === state.activeTabId;
+    span.className = "session-tab" + (active ? " active" : "");
+    // 点击标签任意位置（含 padding 区域）都切换到该会话
+    span.onclick = () => activateSessionTab(t.id);
+    span.ondblclick = (e) => { e.stopPropagation(); renameSessionTab(t.id); };
+    const label = document.createElement("span");
+    label.className = "session-tab-label";
+    label.textContent = t.label;
+    label.title = "双击重命名";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "session-tab-close";
+    close.textContent = "×";
+    close.title = "关闭会话";
+    close.onclick = (e) => { e.stopPropagation(); closeSessionTab(t.id); };
+    span.appendChild(label);
+    span.appendChild(close);
+    box.appendChild(span);
+  });
+}
+
+/* 新建后端会话 → 追加标签并激活；有会话名用会话名，否则默认“会话N” */
+function addSessionTab(conv) {
+  try {
+    const seq = ++state.sessionSeq;
+    const raw = String((conv && conv.title) || "").trim();
+    const tab = {
+      id: "st-" + seq,
+      convId: conv.id,
+      label: (!raw || raw === "新会话") ? ("会话" + seq) : raw.slice(0, 24),
+      auto: !raw || raw === "新会话",  // 尚未生成过名字 → 首条消息可自动生成
+    };
+    state.sessionTabs.push(tab);
+    state.activeTabId = tab.id;
+    state.convId = conv.id;
+    renderSessionTabs();
+    // 新标签追加在最右，自动滚动让它可见
+    requestAnimationFrame(() => {
+      const box = $("session-tabs");
+      if (box) box.scrollLeft = box.scrollWidth;
+    });
+    return tab;
+  } catch (e) { return null; }  // 兜底：标签失败不阻断聊天
+}
+
+/* 双击标签改名（持久化到后端，失败仅提示不中断） */
+async function renameSessionTab(id) {
+  const tab = state.sessionTabs.find(t => t.id === id);
+  if (!tab) return;
+  try {
+    const name = (window.prompt("会话名称：", tab.label) || "").trim();
+    if (!name || name === tab.label) return;
+    const data = await api(`/api/conversations/${tab.convId}`, { method: "PUT", body: { title: name } });
+    tab.label = data.title || name;
+    tab.auto = false;  // 手动改过名后不再自动覆盖
+    renderSessionTabs();
+  } catch (err) { toast(err.message || "重命名失败", true); }
+}
+
+/* 首条消息自动生成会话名（仅当标签仍为默认名，失败静默不影响聊天） */
+async function autoTitleSession(text) {
+  try {
+    const tab = state.sessionTabs.find(t => t.convId === state.convId);
+    if (!tab || !tab.auto) return;
+    const title = String(text || "").trim().slice(0, 20);
+    if (!title) return;
+    const data = await api(`/api/conversations/${state.convId}`, { method: "PUT", body: { title } });
+    tab.label = data.title || title;
+    tab.auto = false;
+    renderSessionTabs();
+  } catch (e) { /* 兜底：命名失败不影响聊天 */ }
+}
+
+async function activateSessionTab(id) {
+  const tab = state.sessionTabs.find(t => t.id === id);
+  if (!tab) return;
+  state.activeTabId = tab.id;
+  renderSessionTabs();
+  switchView("chat");
+  await openConversation(tab.convId);
+}
+
+async function closeSessionTab(id) {
+  try {
+    const idx = state.sessionTabs.findIndex(t => t.id === id);
+    if (idx < 0) return;
+    const tab = state.sessionTabs[idx];
+    // 先持久化到服务端（closed=1）：关闭后刷新不再恢复；失败则保留标签并提示
+    try {
+      await api(`/api/conversations/${tab.convId}`, { method: "DELETE" });
+    } catch (err) {
+      toast("关闭会话失败，请重试：" + err.message, true);
+      return;
+    }
+    state.sessionTabs.splice(idx, 1);
+    if (state.activeTabId === id) {
+      state.activeTabId = null;
+      const neighbor = state.sessionTabs[idx] || state.sessionTabs[idx - 1];
+      if (neighbor) {
+        renderSessionTabs();
+        activateSessionTab(neighbor.id);  // 关闭当前 → 激活相邻会话
+        return;
+      }
+      // 没有剩余标签 → 回到主“会话”视图（空聊天 + 全部文件）
+      showMainChat();
+      return;
+    }
+    renderSessionTabs();
+  } catch (e) { renderSessionTabs(); }  // 兜底：关闭失败不中断
+}
+
+async function openConversation(id) {
+  state.convId = id;
+  try {
+    const data = await api(`/api/conversations/${id}/messages`);
+    const box = $("chat-messages");
+    box.innerHTML = "";
+    if (!data.messages.length) {
+      addBubble("assistant", "这是一个新会话，请描述你的需求。");
+    }
+    data.messages.forEach(m => addBubble(m.role, m.content));
+    // r48：会话最后一条是“待确认”回复 → 刷新/切会话后恢复确认卡（摘要已随消息持久化）
+    const lastMsg = data.messages[data.messages.length - 1];
+    if (lastMsg && lastMsg.confirm) addConfirmCard(lastMsg.confirm);
+    scrollChat();
+  } catch (err) { toast(err.message, true); }
+  const files = (await loadFiles()) || [];  // 切到该会话 → 文件列表刷新为该会话的文件
+  // 槽位绑定本会话：只预填该会话自己的输入文件（防止文件跨会话串显）。
+  // 列表接口按 id 降序返回 → 恢复槽位前转回升序（先上传=文件A=FILE_1），
+  // 与聊天侧映射口径一致；曾直接用降序导致处理时 FILE_N 与聊天完全错位（r43 事故）
+  setSlots(files.filter(f => f.kind === "input" && f.status === "ok")
+    .reverse()  // 降序 → 升序：文件A=最先上传=FILE_1，与聊天映射一致
+    .map(f => ({ fileId: f.id, name: f.original_name, status: `✅ ${f.original_name}` })));
+}
+
+/* 回到主“会话”视图：无激活会话、文件列表显示全部、欢迎语 */
+function showMainChat() {
+  state.activeTabId = null;
+  state.convId = null;
+  renderSessionTabs();
+  switchView("chat");
+  $("chat-messages").innerHTML = "";
+  addBubble("assistant", "你好，请描述你的表格处理需求；上传文件、与 AI 聊清楚需求并确认后，将自动生成结果文件。");
+  loadFiles();
+  setSlots([]);  // 主视图不属于任何会话 → 槽位回到一个空位（防串显）
+}
+
+/* 新建后端会话并激活标签（新会话按钮 / 无会话时上传文件共用） */
+async function createConversation() {
+  const c = await api("/api/conversations", { method: "POST", body: {} });
+  addSessionTab(c);  // 在“会话”右侧追加“会话N”标签
+  switchView("chat");
+  $("chat-messages").innerHTML = "";
+  addBubble("assistant", "新会话已创建，请描述你的需求。");
+  await loadFiles();  // 新会话的文件列表为空
+  return c;
+}
+
+function addBubble(role, text) {
+  const box = $("chat-messages");
+  const div = document.createElement("div");
+  div.className = "msg " + (role === "user" ? "user" : role === "error" ? "error" : "assistant");
+  const bub = document.createElement("div");
+  bub.className = "bubble";
+  if (role === "assistant") bub.innerHTML = renderMarkdown(text);  // AI 回复渲染 Markdown
+  else bub.textContent = text;
+  div.appendChild(bub);
+  box.appendChild(div);
+  scrollChat();
+  return div;
+}
+
+function scrollChat() {
+  const box = $("chat-messages");
+  box.scrollTop = box.scrollHeight;
+}
+
+/* 多行输入框自动增高（发送后回缩到一行） */
+function autoGrow() {
+  const ta = $("chat-text");
+  if (!ta) return;
+  ta.style.height = "auto";
+  ta.style.height = Math.min(ta.scrollHeight, 170) + "px";
+}
+
+async function sendChat() {
+  const input = $("chat-text");
+  const content = input.value.trim();
+  if (!content || state.busy) return;
+  input.value = "";
+  autoGrow();  // 清空后回缩
+  addBubble("user", content);
+
+  if (!state.convId) {
+    try {
+      const created = await api("/api/conversations", {
+        method: "POST",
+        body: { title: content.slice(0, 20) || "新会话" },
+      });
+      addSessionTab(created);  // 首条消息时自动补一个“会话N”标签
+      loadFiles();  // 文件列表切换为该会话（新会话为空）
+    } catch (err) { return; }
+  }
+
+  state.busy = true;
+  $("chat-send").disabled = true;
+  // 需求确认信号：用户回复“是/可以/开始…”这类明确同意的短语 → 回复到达后弹出需求确认框
+  const confirmWord = /^\s*(是|是的|好的?|可以|确认|确认开始|开始|开始吧|开始处理|可以开始|直接开始|没问题|行)[!！。.~～\s]*$/.test(content);
+  const thinking = addBubble("assistant", "思考中…");
+  thinking.classList.add("thinking");
+  try {
+    const data = await api(`/api/conversations/${state.convId}/messages`, {
+      method: "POST",
+      body: { content },
+    });
+    thinking.remove();
+    addBubble("assistant", data.reply);
+    if (data.confirm) addConfirmCard(data.confirm);  // AI 判定需求明确 → 弹确认卡
+    else if (confirmWord && uploadedFileIds().length && !document.querySelector(".confirm-card")) {
+      // 客户已在聊天里同意（“是”等）→ 弹出确认框继续（AI 没给现成摘要时用聊天原话做需求）
+      const instr = fallbackInstruction();
+      if (instr) addConfirmCard(instr);
+    }
+    autoTitleSession(content);  // 首条消息自动生成会话名（标签仍为默认名时）
+  } catch (err) {
+    thinking.remove();
+    addBubble("error", "⚠️ " + err.message + (err.detail ? "\n" + tidyDetail(err.detail) : ""));
+  } finally {
+    state.busy = false;
+    $("chat-send").disabled = false;
+    $("chat-text").focus();
+  }
+}
+
+/* ---------- 文件槽位（多文件上传） ---------- */
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+/* ---------- Markdown 轻量渲染（仅助手消息用；先整体转义再拼标签，杜绝注入） ---------- */
+function renderMarkdown(src) {
+  const fences = [];  // 代码块先抠出占位保护，避免被行级规则拆坏
+  let s = escapeHtml(String(src == null ? "" : src));
+  s = s.replace(/```[^\n]*\n([\s\S]*?)```/g, (m, code) => {
+    fences.push("<pre><code>" + code.replace(/\n+$/, "") + "</code></pre>");
+    return "\u0000" + (fences.length - 1) + "\u0000";
+  });
+  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+
+  const lines = s.split("\n");
+  const out = [];
+  let ul = false, ol = false;
+  let para = [];  // 连续普通行缓冲：单换行=段内换行(<br>)，空行才分段（避免行行都撑大间隔）
+  const closePara = () => {
+    if (para.length) { out.push("<p>" + para.join("<br>") + "</p>"); para = []; }
+  };
+  const closeLists = () => {
+    if (ul) { out.push("</ul>"); ul = false; }
+    if (ol) { out.push("</ol>"); ol = false; }
+  };
+  const flush = () => { closePara(); closeLists(); };
+  const isRow = t => /^\|.*\|$/.test(t);
+  const isSep = t => /^\|[\s:|-]+\|$/.test(t);
+  const cells = t => t.replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t) { flush(); continue; }
+    if (/^\u0000\d+\u0000$/.test(t)) { flush(); out.push(t); continue; }
+    // 表格：当前行 |…| 且下一行是 |---| 分隔行
+    if (isRow(t) && i + 1 < lines.length && isSep(lines[i + 1].trim())) {
+      flush();
+      const head = cells(t);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && isRow(lines[i].trim())) { rows.push(cells(lines[i].trim())); i++; }
+      i--;
+      out.push('<table><thead><tr>' + head.map(c => "<th>" + c + "</th>").join("") +
+        "</tr></thead><tbody>" +
+        rows.map(r => "<tr>" + r.map(c => "<td>" + c + "</td>").join("") + "</tr>").join("") +
+        "</tbody></table>");
+      continue;
+    }
+    const h = t.match(/^(#{1,6})\s+(.*)$/);
+    if (h) { flush(); out.push(h[1].length <= 2 ? "<h4>" + h[2] + "</h4>" : "<h5>" + h[2] + "</h5>"); continue; }
+    if (/^[-*+]\s+/.test(t)) {
+      closePara();
+      if (ol) { out.push("</ol>"); ol = false; }
+      if (!ul) { out.push("<ul>"); ul = true; }
+      out.push("<li>" + t.replace(/^[-*+]\s+/, "") + "</li>");
+      continue;
+    }
+    if (/^\d+[.、)]\s+/.test(t)) {
+      closePara();
+      if (ul) { out.push("</ul>"); ul = false; }
+      if (!ol) { out.push("<ol>"); ol = true; }
+      out.push("<li>" + t.replace(/^\d+[.、)]\s+/, "") + "</li>");
+      continue;
+    }
+    closeLists();
+    para.push(t);  // 普通行进段缓冲，flush 时合并成一个 <p>
+  }
+  flush();
+  return out.join("\n").replace(/\u0000(\d+)\u0000/g, (m, idx) => fences[+idx] || "");
+}
+
+/* 错误详情净化：整段 Traceback 只留最后一行报错，短文本原样（截 600 字） */
+function tidyDetail(d) {
+  if (d === undefined || d === null || d === "") return "";
+  let s = String(d);
+  if (s.includes("Traceback (most recent call last)")) {
+    const rows = s.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+    s = rows[rows.length - 1] || "程序内部错误";
+    return s.length > 300 ? s.slice(0, 300) + "…" : s;
+  }
+  return s.length > 600 ? s.slice(0, 600) + "…" : s;
+}
+
+function addSlot() {
+  if (state.slots.length >= 26) {  // 标签到 Z 为止
+    toast("最多可添加 26 个文件位置（文件A ~ 文件Z）", true);
+    return;
+  }
+  state.slots.push({ id: ++state.slotSeq, fileId: null, name: "", status: "", error: false });
+  renderSlots();
+}
+
+function removeSlot(id) {
+  state.slots = state.slots.filter(s => s.id !== id);
+  if (!state.slots.length) addSlot();  // 至少保留一个位置
+  else renderSlots();
+}
+
+/* 重建整个槽位列表（切换/新建会话时调用）：槽位只属于当前会话，
+   防止文件跨会话串显；descs 为空时补一个空槽位 */
+function setSlots(descs) {
+  state.slots = (descs || []).map(d => ({
+    id: ++state.slotSeq,
+    fileId: d.fileId != null ? d.fileId : null,
+    name: d.name || "",
+    status: d.status || "",
+    error: false,
+  }));
+  if (!state.slots.length) {
+    state.slots.push({ id: ++state.slotSeq, fileId: null, name: "", status: "", error: false });
+  }
+  renderSlots();  // renderSlots 内部会刷新确认条
+}
+
+function renderSlots() {
+  const box = $("slot-list");
+  box.innerHTML = "";
+  state.slots.forEach((s, i) => {
+    const row = document.createElement("div");
+    row.className = "slot-row" + (s.error ? " err" : "");
+    row.innerHTML = `
+      <div class="slot-head">
+        <span class="slot-no">文件 ${String.fromCharCode(65 + i)}</span>
+        <button type="button" class="btn sm danger slot-del">移除</button>
+      </div>
+      <input type="file" accept=".xlsx">
+      <div class="slot-status muted">${escapeHtml(s.status)}</div>`;
+    row.querySelector(".slot-del").onclick = () => removeSlot(s.id);
+    row.querySelector("input").onchange = (e) => uploadSlot(s.id, e.target);
+    box.appendChild(row);
+  });
+  $("btn-add-slot").classList.toggle("hidden", state.slots.length >= 26);
+}
+
+async function uploadSlot(id, inputEl) {
+  const s = state.slots.find(x => x.id === id);
+  const file = inputEl.files && inputEl.files[0];
+  if (!s || !file) return;
+  s.fileId = null;
+  s.name = file.name;
+  s.status = "上传中…";
+  s.error = false;
+  renderSlots();
+
+  // 无会话时上传 → 自动开一个新会话（文件必须有所属会话才能按会话隔离显示）
+  try {
+    if (!state.convId) await createConversation();
+  } catch (err) {
+    s.fileId = null;
+    s.status = `❌ ${err.message}`;
+    s.error = true;
+    renderSlots();
+    toast(err.message, true);
+    return;
+  }
+
+  const fd = new FormData();
+  fd.append("file", file);
+  if (state.convId) fd.append("conv_id", state.convId);  // 归属当前会话
+  try {
+    const data = await api("/api/files/upload", { method: "POST", body: fd });
+    s.fileId = data.file_id;
+    s.name = data.original_name;
+    s.status = `✅ ${data.original_name}`;
+    s.error = false;
+    await loadFiles();
+  } catch (err) {
+    s.fileId = null;
+    s.status = `❌ ${err.message}`;
+    s.error = true;
+    toast(err.message, true);
+  }
+  renderSlots();
+}
+
+function uploadedFileIds() {
+  return state.slots.filter(s => s.fileId).map(s => s.fileId);
+}
+
+async function loadFiles() {
+  try {
+    // 会话隔离：只显示当前会话的文件。主视图（无会话）不列任何文件——
+    // 曾按“全部”显示导致文件跨会话串显的观感（客户看到别的会话的文件）
+    if (!state.convId) {
+      const mbox = $("file-list");
+      mbox.innerHTML = '<div class="muted">点击上方任一会话，在其中查看该会话的文件</div>';
+      return [];
+    }
+    const url = `/api/files?conv_id=${state.convId}`;
+    const data = await api(url);
+    const box = $("file-list");
+    box.innerHTML = "";
+    if (!data.files.length) {
+      box.innerHTML = '<div class="muted">暂无文件</div>';
+      return data.files;
+    }
+    data.files.forEach(f => {
+      const div = document.createElement("div");
+      div.className = "file-item";
+      div.innerHTML = `
+        <span class="kind ${f.kind}">${f.kind === "input" ? "原始" : "结果"}</span>
+        <span class="name" title="${escapeHtml(f.original_name)}">${escapeHtml(f.original_name)}</span>
+        <span class="muted">${fmtSize(f.size || 0)}</span>
+        <span class="file-actions">
+          <button class="btn sm">预览</button>
+          <button class="btn sm">下载</button>
+          <button class="btn sm danger">删除</button>
+        </span>`;
+      const [btnPrev, btnDl, btnDel] = div.querySelectorAll(".file-actions button");
+      btnPrev.onclick = () => openPreview(f.id, f.original_name);
+      btnDl.onclick = () => downloadFile(f.id, f.original_name);
+      btnDel.onclick = async () => {
+        if (!confirm(`确定删除「${f.original_name}」？`)) return;
+        try {
+          await api(`/api/files/${f.id}`, { method: "DELETE" });
+          await loadFiles();
+          toast("已删除");
+        } catch (err) { toast(err.message, true); }
+      };
+      box.appendChild(div);
+    });
+    return data.files;
+  } catch (err) { return []; }  /* toast 已弹 */
+}
+
+async function downloadFile(id, name) {
+  try {
+    const resp = await fetch(`/api/files/${id}/download`);
+    if (!resp.ok) {
+      let msg = "下载失败";
+      try { msg = (await resp.json()).error.message || msg; } catch (e) { /* 忽略 */ }
+      toast(msg, true);
+      return;
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name || "result.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (err) {
+    toast("下载失败，请重试", true);
+  }
+}
+
+/* ---------- 文件预览（只读：后端复用确定性读取器，全部行 + 列类型，
+   每次 300 行分片渲染、滚动到底自动续，避免大表卡死页面） ---------- */
+const PV_CHUNK = 300;
+let pvData = null;   // 当前预览数据（后端返回全量）
+let pvShown = 0;     // 已渲染行数
+
+function pvMetaText() {
+  const d = pvData;
+  let meta = d.columns.length
+    ? `共 ${d.total_rows} 行 · 已显示 ${pvShown} 行`
+    : "（空工作表，无表头与数据）";
+  if (d.warnings && d.warnings.length) meta += `\n⚠️ ${d.warnings.join("；")}`;
+  return meta;
+}
+
+function renderPvChunk() {
+  const d = pvData;
+  if (!d) return;
+  const tbody = document.querySelector("#pv-table tbody");
+  if (!tbody) return;
+  const end = Math.min(pvShown + PV_CHUNK, d.rows.length);
+  const frag = document.createDocumentFragment();
+  for (let i = pvShown; i < end; i++) {
+    const tr = document.createElement("tr");
+    d.rows[i].forEach(v => {
+      const td = document.createElement("td");
+      const txt = v == null ? "" : String(v);
+      td.textContent = txt.length > 80 ? txt.slice(0, 80) + "…" : txt;
+      if (txt) td.title = txt;  // 悬停看未截断全文
+      tr.appendChild(td);
+    });
+    frag.appendChild(tr);
+  }
+  tbody.appendChild(frag);
+  pvShown = end;
+  $("pv-meta").textContent = pvMetaText();
+}
+
+async function openPreview(fileId, name) {
+  const mask = $("preview-modal");
+  $("pv-title").textContent = `预览：${name}`;
+  $("pv-tabs").innerHTML = "";
+  $("pv-tabs").classList.add("hidden");
+  $("pv-meta").textContent = "加载中…";
+  $("pv-table").innerHTML = "";
+  mask.classList.remove("hidden");
+  $("pv-close").onclick = () => mask.classList.add("hidden");
+  // 滚动到底 → 续渲染下一片（on* 赋值天然不重复绑定）
+  const sc = $("pv-scroll");
+  sc.onscroll = () => {
+    if (!pvData || pvShown >= pvData.rows.length) return;
+    if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 80) renderPvChunk();
+  };
+  await loadPreview(fileId, null, name);
+}
+
+async function loadPreview(fileId, sheet, name) {
+  try {
+    const q = sheet ? `?sheet=${encodeURIComponent(sheet)}` : "";
+    const d = await api(`/api/files/${fileId}/preview${q}`);
+    pvData = d;
+    pvShown = 0;
+
+    // sheet 切换标签（多于 1 个 sheet 才显示）
+    const tabs = $("pv-tabs");
+    tabs.innerHTML = "";
+    tabs.classList.toggle("hidden", d.sheets.length <= 1);
+    d.sheets.forEach(s => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "pv-tab" + (s === d.sheet ? " on" : "");
+      b.textContent = s;
+      b.onclick = () => loadPreview(fileId, s, name);
+      tabs.appendChild(b);
+    });
+
+    // 表头（列名 + 列类型小字）
+    const t = $("pv-table");
+    t.innerHTML = "";
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    d.columns.forEach(c => {
+      const th = document.createElement("th");
+      th.textContent = c.name;
+      const it = document.createElement("i");
+      it.textContent = c.dtype;
+      th.appendChild(it);
+      htr.appendChild(th);
+    });
+    thead.appendChild(htr);
+    const tbody = document.createElement("tbody");
+    t.appendChild(thead);
+    t.appendChild(tbody);
+
+    renderPvChunk();  // 首片
+    // 内容不足一屏时直接补满，避免矮表还要手动滚
+    const sc = $("pv-scroll");
+    while (pvShown < d.rows.length && sc.scrollHeight <= sc.clientHeight + 80) {
+      renderPvChunk();
+    }
+    $("pv-meta").textContent = pvMetaText();
+  } catch (err) {
+    pvData = null;
+    $("pv-meta").textContent = `预览失败：${err.message}`;
+  }
+}
+
+/* ---------- 需求确认 + 处理（全程在聊天里完成） ---------- */
+// 需求确认框（唯一确认入口）：与聊天输入框同宽、按钮在框内右下角（像发送键）。
+// 取消 = 整个框消失，回到聊天继续聊；聊到客户确认需求（AI 再给确认 / 客户回复“是”）再弹出来。
+function addConfirmCard(summary) {
+  try {
+    const box = $("chat-messages");
+    box.querySelectorAll(".msg.confirm-wrap").forEach(w => w.remove());  // 只保留最新一张
+    const wrap = document.createElement("div");
+    wrap.className = "msg assistant confirm-wrap";
+    const card = document.createElement("div");
+    card.className = "confirm-card";
+    card.innerHTML = `
+      <div class="confirm-title">📋 请确认处理需求</div>
+      <textarea class="confirm-text" rows="4"></textarea>
+      <div class="confirm-actions">
+        <button type="button" class="btn ghost">取消</button>
+        <button type="button" class="btn primary">确认开始处理</button>
+      </div>`;
+    card.querySelector(".confirm-text").value = summary || "";
+    const [btnCancel, btnOk] = card.querySelectorAll("button");
+    btnOk.onclick = () => runProcess(card.querySelector(".confirm-text").value.trim(), card);
+    btnCancel.onclick = () => wrap.remove();  // 取消 → 框消失，继续在聊天框聊，直到再次确认需求
+    wrap.appendChild(card);
+    box.appendChild(wrap);
+    scrollChat();
+    return card;
+  } catch (e) {  // 兜底：卡片渲染失败不阻断聊天
+    if (summary) addBubble("assistant", "需求摘要：" + summary + "（确认组件异常，请稍后重发确认消息）");
+    return null;
+  }
+}
+
+// 结果卡：摘要 + 下载按钮（生成的计算代码不展示给客户）
+function addResultBubble(summary, outputs) {
+  try {
+    const box = $("chat-messages");
+    const wrap = document.createElement("div");
+    wrap.className = "msg assistant";
+    const card = document.createElement("div");
+    card.className = "result-card";
+    const s = document.createElement("div");
+    s.className = "result-summary";
+    s.textContent = "✅ " + summary + (outputs.length > 1 ? `（${outputs.length} 个结果文件）` : "");
+    card.appendChild(s);
+    outputs.forEach(o => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn primary";
+      btn.textContent = `下载 ${o.name}`;
+      btn.onclick = () => downloadFile(o.file_id, o.name);
+      card.appendChild(btn);
+    });
+    wrap.appendChild(card);
+    box.appendChild(wrap);
+    scrollChat();
+  } catch (e) { toast("结果展示异常，可在左侧「我的文件」中下载", true); }
+}
+
+// 兜底需求文本：聊天里用户说过的原话拼接（file/mock 模式没有 AI 摘要时用）
+function fallbackInstruction() {
+  const els = document.querySelectorAll("#chat-messages .msg.user .bubble");
+  const parts = [];
+  els.forEach(e => { const t = (e.textContent || "").trim(); if (t) parts.push(t); });
+  let s = parts.join("\n");
+  if (s.length > 2000) s = s.slice(-2000);
+  return s.trim();
+}
+
+async function runProcess(instruction, card) {
+  const fileIds = uploadedFileIds();
+  if (!fileIds.length) { toast("请先在左侧上传至少一个文件", true); return; }
+  if (!instruction) { toast("请先在聊天中描述你的处理需求", true); return; }
+  if (state.busy) return;
+
+  if (card) card.querySelectorAll("button").forEach(b => { b.disabled = true; });
+  state.busy = true;
+  $("chat-send").disabled = true;
+  const thinking = addBubble("assistant", `正在分析 ${fileIds.length} 个文件并计算，请稍候…`);
+  thinking.classList.add("thinking");
+
+  // 无会话时先建会话（结果摘要需要落到会话历史）
+  if (!state.convId) {
+    try {
+      const created = await api("/api/conversations", {
+        method: "POST",
+        body: { title: instruction.slice(0, 20) || "文件处理" },
+      });
+      addSessionTab(created);
+      loadFiles();  // 文件列表切换为该会话
+    } catch (err) {
+      thinking.remove();
+      addBubble("error", "⚠️ " + err.message);
+      if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });
+      state.busy = false;
+      $("chat-send").disabled = false;
+      return;
+    }
+  }
+
+  try {
+    const body = { file_ids: fileIds, instruction, conversation_id: state.convId };
+    const data = await api("/api/process", { method: "POST", body });
+    const outputs = (data.outputs && data.outputs.length)
+      ? data.outputs
+      : [{ file_id: data.output_file_id, name: data.output_name }];
+    thinking.remove();
+    addResultBubble(data.summary, outputs);  // 聊天内出结果卡（摘要已由服务端入库，不整页刷新以免丢卡）
+    if (card) {
+      const acts = card.querySelector(".confirm-actions");
+      if (acts) {
+        acts.innerHTML = "";
+        const note = document.createElement("span");
+        note.className = "muted";
+        note.textContent = "✅ 已按该需求完成处理";
+        acts.appendChild(note);
+      }
+    }
+    await loadFiles();
+    toast("处理完成");
+  } catch (err) {
+    thinking.remove();
+    addBubble("error", "⚠️ " + err.message + (err.detail ? "\n" + tidyDetail(err.detail) : ""));
+    if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });  // 失败可原卡重试
+    toast(err.message, true);
+  } finally {
+    state.busy = false;
+    $("chat-send").disabled = false;
+  }
+}
+
+async function refreshConversation() {
+  if (!state.convId) return;
+  try {
+    const data = await api(`/api/conversations/${state.convId}/messages`);
+    const box = $("chat-messages");
+    box.innerHTML = "";
+    data.messages.forEach(m => addBubble(m.role, m.content));
+    const lastMsg = data.messages[data.messages.length - 1];
+    if (lastMsg && lastMsg.confirm) addConfirmCard(lastMsg.confirm);  // r48：同 openConversation
+    scrollChat();
+  } catch (e) { /* 兜底：刷新失败不影响处理结果展示 */ }
+}
+
+/* ---------- 使用记录（按天） ---------- */
+function renderDay(day, isFirst) {
+  const det = document.createElement("details");
+  det.className = "record-day";
+  det.open = isFirst;
+
+  const sum = document.createElement("summary");
+  const nMsg = day.conversations.reduce((n, c) => n + c.messages.length, 0);
+  sum.innerHTML = `<b>${escapeHtml(day.date)}</b>
+    <span class="muted">· ${day.conversations.length} 个会话 / ${nMsg} 条消息 · ${day.files.length} 个文件</span>`;
+  det.appendChild(sum);
+
+  const body = document.createElement("div");
+  body.className = "record-body";
+
+  day.conversations.forEach(c => {
+    const block = document.createElement("div");
+    block.className = "record-conv";
+    const h = document.createElement("div");
+    h.className = "record-conv-title";
+    h.textContent = `💬 ${c.title}（${c.created_at}）`;
+    block.appendChild(h);
+    if (!c.messages.length) {
+      const p = document.createElement("div");
+      p.className = "muted";
+      p.textContent = "（无消息）";
+      block.appendChild(p);
+    }
+    c.messages.forEach(m => {
+      const line = document.createElement("div");
+      line.className = "record-msg " + (m.role === "user" ? "user" : "assistant");
+      const who = m.role === "user" ? "我" : m.role === "error" ? "错误" : "AI";
+      line.innerHTML = `<span class="who">${who}</span><span class="txt">${escapeHtml(m.content)}</span>`;
+      if (m.file_id) {
+        const btn = document.createElement("button");
+        btn.className = "btn sm";
+        btn.textContent = "下载附件";
+        btn.onclick = () => downloadFile(m.file_id, "file.xlsx");
+        line.appendChild(btn);
+      }
+      block.appendChild(line);
+    });
+    body.appendChild(block);
+  });
+
+  if (day.files.length) {
+    const h = document.createElement("div");
+    h.className = "record-conv-title";
+    h.textContent = "📁 当天文件";
+    body.appendChild(h);
+    day.files.forEach(f => {
+      const line = document.createElement("div");
+      line.className = "record-file";
+      line.innerHTML = `
+        <span class="kind ${f.kind}">${f.kind === "input" ? "输入" : "输出"}</span>
+        <span class="name">${escapeHtml(f.name)}</span>
+        <span class="muted">${fmtSize(f.size || 0)} · ${f.created_at}</span>`;
+      const btn = document.createElement("button");
+      btn.className = "btn sm";
+      btn.textContent = "下载";
+      btn.onclick = () => downloadFile(f.id, f.name);
+      line.appendChild(btn);
+      body.appendChild(line);
+    });
+  }
+
+  det.appendChild(body);
+  return det;
+}
+
+async function loadRecords() {
+  const box = $("records-days");
+  box.innerHTML = '<div class="muted">加载中…</div>';
+  try {
+    const data = await api("/api/records");
+    box.innerHTML = "";
+    if (!data.days.length) {
+      box.innerHTML = '<div class="muted">暂无记录</div>';
+      return;
+    }
+    data.days.forEach((d, i) => box.appendChild(renderDay(d, i === 0)));
+  } catch (err) {
+    box.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+/* ---------- 管理后台（仅管理员可见）：统一 API 配置卡 ---------- */
+async function loadAdminLLM() {
+  const box = $("admin-llm");
+  if (!box) return;
+  box.innerHTML = '<div class="muted">加载中…</div>';
+  try {
+    const data = await api("/api/admin/llm");
+    const c = data.config || {};
+    box.innerHTML = "";
+    const form = document.createElement("div");
+    form.className = "llm-form";
+    form.innerHTML = `
+      <label class="llm-field">接口地址
+        <input id="llm-base" type="text" placeholder="https://api.example.com/v1"
+               value="${escapeHtml(c.api_base_url || "")}"></label>
+      <label class="llm-field">模型名
+        <input id="llm-model" type="text" placeholder="模型名称"
+               value="${escapeHtml(c.model_name || "")}"></label>
+      <label class="llm-field">API Key
+        <span class="key-wrap">
+          <input id="llm-key" type="password"
+                 placeholder="${c.api_key_set ? "已配置（留空保持不变）" : "sk-…"}"
+                 value="${escapeHtml(c.api_key || "")}">
+          <button type="button" class="eye-btn" id="llm-key-eye" title="显示 Key">👁</button>
+        </span></label>
+      <button class="btn" id="llm-save" type="button">保存</button>`;
+    box.appendChild(form);
+    bindEye($("llm-key-eye"), $("llm-key"));
+
+    const status = document.createElement("div");
+    status.className = "muted";
+    if (data.mode !== "api") {
+      status.textContent = `当前运行模式为 ${data.mode}（离线演示，不调用公网 API），无需配置即可体验。`;
+    } else if (data.configured) {
+      status.textContent = `已生效（来源：${data.source === "settings" ? "后台配置" : "config.yaml"}）——「统一API」客户可用。`;
+    } else {
+      status.textContent = "尚未配置：API 地址 / 模型名 / Key 三者填齐后，「统一API」客户才能使用。";
+      status.classList.add("admin-warn");
+    }
+    box.appendChild(status);
+
+    const origKey = c.api_key || "";  // 明文原值：未改动不回传，保持后端“掩码=不改/留空=清空”语义
+    $("llm-save").onclick = async () => {
+      try {
+        const body = {
+          api_base_url: $("llm-base").value.trim(),
+          model_name: $("llm-model").value.trim(),
+        };
+        const kv = $("llm-key").value.trim();
+        if (kv !== origKey) body.api_key = kv;  // 改了才传（含显式清空）
+        const r = await api("/api/admin/llm", { method: "PUT", body });
+        toast(r.configured ? "统一 API 配置已保存" : "已保存，但三件套未填齐，暂不生效");
+        loadAdminLLM();
+      } catch (err) { toast(err.message, true); }
+    };
+  } catch (err) {
+    box.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+/* ---------- 管理后台：注册设置（自由/邀请码/关闭 + 邀请码管理） ---------- */
+async function loadAdminRegister() {
+  const box = $("admin-register");
+  if (!box) return;
+  box.innerHTML = '<div class="muted">加载中…</div>';
+  try {
+    const data = await api("/api/admin/register");
+    box.innerHTML = "";
+    const form = document.createElement("div");
+    form.className = "llm-form";
+    form.innerHTML = `
+      <label class="llm-field">注册方式
+        <select id="reg-mode">
+          <option value="open">自由注册（任何人可注册）</option>
+          <option value="invite">邀请码注册（需要邀请码才能注册）</option>
+          <option value="closed">关闭注册（仅管理员建号）</option>
+        </select></label>
+      <label class="llm-field" id="reg-code-field">邀请码
+        <span class="key-wrap">
+          <input id="reg-code" type="text" placeholder="启用邀请码注册时必填"
+                 value="${escapeHtml(data.invite_code || "")}">
+          <button type="button" class="eye-btn" id="reg-gen" title="随机生成邀请码">🎲</button>
+        </span></label>
+      <button class="btn" id="reg-save" type="button">保存</button>`;
+    box.appendChild(form);
+
+    const modeSel = $("reg-mode");
+    const codeField = $("reg-code-field");
+    const syncField = () => codeField.classList.toggle("hidden", modeSel.value !== "invite");
+    modeSel.value = ["open", "invite", "closed"].includes(data.register_mode)
+      ? data.register_mode : "open";
+    syncField();
+    modeSel.onchange = syncField;
+
+    $("reg-gen").onclick = () => {
+      // 6 位易口述字母数字码（去易混淆的 0/O/1/I）
+      const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+      let s = "";
+      for (let i = 0; i < 6; i++) s += chars[Math.floor(Math.random() * chars.length)];
+      $("reg-code").value = s;
+    };
+
+    $("reg-save").onclick = async () => {
+      try {
+        await api("/api/admin/register", {
+          method: "PUT",
+          body: {
+            register_mode: modeSel.value,
+            invite_code: $("reg-code").value.trim(),
+          },
+        });
+        toast("注册设置已保存，立即生效");
+        loadAdminRegister();
+      } catch (err) { toast(err.message, true); }
+    };
+
+    const note = document.createElement("div");
+    note.className = "muted";
+    note.textContent = data.source === "settings"
+      ? "当前生效来源：后台配置（覆盖 config.yaml）。"
+      : "当前生效来源：config.yaml。保存后以后台配置为准。";
+    box.appendChild(note);
+  } catch (err) {
+    box.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+/* ---------- 管理后台：数据备份（整站迁移包 / 客户数据包） ---------- */
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+async function loadAdminBackup() {
+  const box = $("admin-backup");
+  if (!box) return;
+  try {
+    const data = await api("/api/admin/backups");
+    const items = data.backups || [];
+    box.innerHTML = "";
+
+    const actions = document.createElement("div");
+    actions.className = "backup-actions";
+    const mkBtn = (label, scope, title) => {
+      const b = document.createElement("button");
+      b.className = "btn primary";
+      b.type = "button";
+      b.textContent = label;
+      b.title = title;
+      b.onclick = async () => {
+        if (b.disabled) return;  // 防连点
+        const yes = await confirmModal(
+          scope === "site" ? "备份整个网站" : "备份客户数据",
+          scope === "site"
+            ? "将打包全部代码、配置（含 API Key）、数据库与客户文件，生成 site_xxx.zip，"
+              + "下载后解压到新服务器即可部署。确定备份？"
+            : "只打包客户的聊天记录与上传/输出文件（不含代码与配置），"
+              + "生成 data_xxx.zip。确定备份？");
+        if (!yes) return;
+        b.disabled = true;
+        b.textContent = "备份中…";
+        try {
+          const r = await api("/api/admin/backup", { method: "POST", body: { scope } });
+          toast(`备份完成：${r.name}（${fmtSize(r.size)}），请在下方列表下载`);
+        } catch (err) { toast(err.message, true); }
+        b.disabled = false;
+        b.textContent = label;
+        loadAdminBackup();
+      };
+      return b;
+    };
+    actions.appendChild(mkBtn("备份整个网站", "site", "代码+配置+数据库+客户文件，用于迁移部署"));
+    actions.appendChild(mkBtn("备份客户数据", "data", "只含聊天记录与客户文件"));
+    box.appendChild(actions);
+
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "暂无备份，点上方按钮创建。";
+      box.appendChild(empty);
+      return;
+    }
+    const list = document.createElement("div");
+    list.className = "backup-list";
+    items.forEach(it => {
+      const row = document.createElement("div");
+      row.className = "file-item";
+      const kind = document.createElement("span");
+      kind.className = "kind" + (it.name.startsWith("site_") ? " output" : "");
+      kind.textContent = it.kind;
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = it.name;
+      name.title = it.name;
+      const meta = document.createElement("span");
+      meta.className = "muted";
+      meta.style.flexShrink = "0";
+      meta.textContent = `${fmtSize(it.size)} · ${it.mtime}`;
+      const dl = document.createElement("a");
+      dl.className = "btn sm";
+      dl.textContent = "下载";
+      dl.href = `/api/admin/backup/download?name=${encodeURIComponent(it.name)}`;
+      row.appendChild(kind);
+      row.appendChild(name);
+      row.appendChild(meta);
+      row.appendChild(dl);
+      list.appendChild(row);
+    });
+    box.appendChild(list);
+  } catch (err) {
+    box.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+/* ---------- 管理后台（仅管理员可见）：用户列表 + AI开通/停用/重置密码/角色/删除 ---------- */
+const LLM_MODE_LABEL = { none: "未开通", global: "统一API", custom: "单独API" };
+
+async function setAdminUserLLM(u, mode, sel) {
+  if (mode === "custom") {
+    // 单独 API：弹窗输入（一个框填三件套），取消则恢复原选项
+    openUserLLMModal(u);
+    return;
+  }
+  if (sel && sel.disabled) return;  // 防连点：上一次操作还在进行中
+  if (mode !== "none") {
+    // 自绘确认弹窗（不阻塞主线程，避免原生 confirm 卡死页面/F5）
+    const yes = await confirmModal(
+      `开通「${LLM_MODE_LABEL[mode]}」`,
+      `确定把「${u.username}」开通为「${LLM_MODE_LABEL[mode]}」？开通后即可使用 AI 功能。`);
+    if (!yes) { loadAdminUsers(); return; }  // 取消 → 恢复列表原选项
+  }
+  if (sel) sel.disabled = true;  // 提交期间锁住，防重复请求
+  try {
+    await api(`/api/admin/users/${u.id}/llm`, { method: "POST", body: { mode } });
+    toast(mode === "none" ? `已关闭「${u.username}」的 AI` : `「${u.username}」已开通「${LLM_MODE_LABEL[mode]}」`);
+  } catch (err) { toast(err.message, true); }
+  loadAdminUsers();
+}
+
+/* 密钥「眼睛」：点击在 明文/密文 间切换 */
+function bindEye(btn, input) {
+  if (!btn || !input) return;
+  btn.onclick = () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    btn.textContent = show ? "🙈" : "👁";
+    btn.title = show ? "隐藏 Key" : "显示 Key";
+  };
+}
+
+/* 通用自绘确认弹窗：Promise 化，替代原生 confirm（原生模态阻塞主线程，
+   阻塞期间 F5 刷新无效、页面像“卡死/乱码”）。元素缺失时兜底用原生 confirm。 */
+function confirmModal(title, text) {
+  return new Promise(resolve => {
+    const mask = $("confirm-modal");
+    if (!mask) { resolve(window.confirm(text)); return; }
+    $("cfm-title").textContent = title;
+    $("cfm-text").textContent = text;
+    mask.classList.remove("hidden");
+    const done = v => {
+      mask.classList.add("hidden");
+      $("cfm-ok").onclick = null;
+      $("cfm-cancel").onclick = null;
+      resolve(v);
+    };
+    $("cfm-ok").onclick = () => done(true);
+    $("cfm-cancel").onclick = () => done(false);
+  });
+}
+
+/* 单独 API 配置弹窗：回显现有配置便于维护修改。
+   base/model 留空 = 回落统一配置；Key 必填（已有配置时留空 = 保持原 Key 不变） */
+function openUserLLMModal(u) {
+  const mask = $("llm-modal");
+  if (!mask) return;
+  const cfg = u.custom_cfg || {};
+  const editing = !!u.custom_set;  // 已有配置 = 维护模式
+  $("llm-modal-title").textContent = editing
+    ? `修改「${u.username}」的单独 API`
+    : `为「${u.username}」配置单独 API`;
+  $("llm-modal-hint").textContent = editing
+    ? "已回显现有配置，直接改后保存即可。接口地址/模型名留空 = 回落统一配置；API Key 留空 = 保持原 Key。"
+    : "接口地址与模型名留空 = 使用统一 API 配置；API Key 必填。";
+  $("mllm-base").value = cfg.api_base_url || "";
+  $("mllm-model").value = cfg.model_name || "";
+  $("mllm-key").value = cfg.api_key || "";
+  $("mllm-key").type = "password";  // 每次打开默认密文
+  const eye = $("mllm-key-eye");
+  if (eye) { eye.textContent = "👁"; eye.title = "显示 Key"; }
+  bindEye(eye, $("mllm-key"));
+  const save = $("mllm-save");
+  save.disabled = false;
+  save.textContent = editing ? "保存" : "开通";
+  mask.classList.remove("hidden");
+
+  const close = () => { mask.classList.add("hidden"); loadAdminUsers(); };
+  $("mllm-cancel").onclick = close;  // 取消 → 恢复列表原选项
+  save.onclick = async () => {
+    const key = $("mllm-key").value.trim();
+    if (!key && !editing) { toast("单独 API 必须填写 Key 才算开通", true); return; }
+    save.disabled = true;  // 防连点重复提交
+    try {
+      const config = {
+        api_base_url: $("mllm-base").value.trim(),
+        model_name: $("mllm-model").value.trim(),
+      };
+      if (key) config.api_key = key;  // 留空不传 → 后端合并时保留原 Key
+      await api(`/api/admin/users/${u.id}/llm`, {
+        method: "POST",
+        body: { mode: "custom", config },
+      });
+      toast(editing ? `「${u.username}」的单独 API 配置已保存` : `「${u.username}」已开通单独 API`);
+      mask.classList.add("hidden");
+      loadAdminUsers();
+    } catch (err) {
+      toast(err.message, true);
+      save.disabled = false;  // 失败可改后重试
+    }
+  };
+}
+
+/* 重置客户密码弹窗：手动输入或随机生成，保存成功后弹窗切换为结果页，
+   明确回显「重置成了什么」，管理员照着复制发给客户。 */
+function openResetPwdModal(u) {
+  const mask = $("reset-modal");
+  if (!mask) return;
+  $("reset-title").textContent = `重置「${u.username}」的密码`;
+  $("reset-new").value = "";
+  $("reset-form").classList.remove("hidden");
+  $("reset-done").classList.add("hidden");
+  const save = $("reset-save");
+  save.disabled = false;
+  mask.classList.remove("hidden");
+
+  $("reset-cancel").onclick = () => mask.classList.add("hidden");
+  $("reset-gen").onclick = () => { $("reset-new").value = genPassword(); };
+  $("reset-close").onclick = () => mask.classList.add("hidden");
+  save.onclick = async () => {
+    const pwd = $("reset-new").value.trim();
+    if (pwd.length < 6) { toast("新密码至少 6 位", true); return; }
+    save.disabled = true;  // 防连点
+    try {
+      await api(`/api/admin/users/${u.id}/password`, { method: "POST", body: { password: pwd } });
+      $("reset-pwd-text").textContent = pwd;
+      $("reset-form").classList.add("hidden");
+      $("reset-done").classList.remove("hidden");  // 结果回显：密码已重置成什么
+    } catch (err) { toast(err.message, true); save.disabled = false; }
+  };
+}
+
+/* 随机密码：10 位，去掉易混淆的 0/O/1/l/I，用 crypto 安全随机 */
+function genPassword() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+  const buf = new Uint32Array(10);
+  crypto.getRandomValues(buf);
+  let s = "";
+  for (let i = 0; i < 10; i++) s += chars[buf[i] % chars.length];
+  return s;
+}
+
+async function loadAdminUsers() {
+  const box = $("admin-users");
+  if (!box) return;
+  box.innerHTML = '<div class="muted">加载中…</div>';
+  try {
+    const data = await api("/api/admin/users");
+    const rows = data.users || [];
+    const fmtTok = n => Number(n || 0).toLocaleString("en-US");
+    box.innerHTML = "";
+    if (!rows.length) { box.innerHTML = '<div class="muted">暂无用户</div>'; return; }
+
+    const table = document.createElement("table");
+    table.className = "admin-table";
+    table.innerHTML = `<thead><tr>
+      <th>用户名</th><th>角色</th><th>AI开通</th><th>TOKEN用量/限额</th><th>状态</th><th>会话/消息/文件</th>
+      <th>注册时间</th><th>最后活动</th><th>操作</th></tr></thead>`;
+    const tb = document.createElement("tbody");
+    rows.forEach(u => {
+      const tr = document.createElement("tr");
+      if (u.disabled) tr.className = "admin-row-disabled";
+      const me = data.admin_id === u.id;
+      tr.innerHTML = `
+        <td>${escapeHtml(u.username)}${u.protected ? ' <span class="kind output" title="受保护账号：任何管理员都不能停用/删除/重置密码/调整角色">受保护</span>' : ""}${me ? ' <span class="muted">（我）</span>' : ""}</td>
+        <td><span class="kind ${u.role === "admin" ? "output" : "input"}">${u.role === "admin" ? "管理员" : "用户"}</span></td>
+        <td class="admin-llm-cell"></td>
+        <td class="admin-token-cell"></td>
+        <td>${u.disabled ? '<span class="admin-warn">已停用</span>' : "正常"}</td>
+        <td>${u.conversations} / ${u.messages} / ${u.files}</td>
+        <td class="muted">${u.created_at || "-"}</td>
+        <td class="muted">${u.last_active || "-"}</td>
+        <td class="admin-actions"></td>`;
+      const acts = tr.querySelector(".admin-actions");
+
+      // AI 开通三态：未开通 / 统一API / 单独API（管理员本身豁免，无需开通）
+      const llmCell = tr.querySelector(".admin-llm-cell");
+      if (me) {
+        llmCell.innerHTML = '<span class="muted">豁免</span>';
+      } else {
+        const sel = document.createElement("select");
+        sel.className = "admin-llm-select";
+        ["none", "global", "custom"].forEach(m => {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = LLM_MODE_LABEL[m] + (m === "custom" && u.custom_set ? "✓" : "");
+          sel.appendChild(opt);
+        });
+        sel.value = u.llm_mode || "none";
+        sel.disabled = !!u.protected;  // 受保护账号：AI开通也不可被后台改
+        sel.onchange = () => setAdminUserLLM(u, sel.value, sel);
+        llmCell.appendChild(sel);
+        // 已开通单独 API 的行：下拉选同值不触发 onchange，提供独立入口维护修改
+        if (u.llm_mode === "custom" && u.custom_set && !u.protected) {
+          const btnEdit = document.createElement("button");
+          btnEdit.className = "btn sm ghost";
+          btnEdit.textContent = "改配置";
+          btnEdit.title = "查看/修改该账号的单独 API 配置";
+          btnEdit.onclick = () => openUserLLMModal(u);
+          llmCell.appendChild(btnEdit);
+        }
+      }
+
+      // TOKEN 用量/限额：管理员豁免（不限量）；普通用户可看用量、设限额（0=不限）、清零
+      const tokCell = tr.querySelector(".admin-token-cell");
+      if (u.role === "admin") {
+        tokCell.innerHTML = '<span class="muted" title="管理员不限制 TOKEN 用量">豁免</span>';
+      } else {
+        const over = u.token_limit > 0 && u.tokens_used >= u.token_limit;
+        const info = document.createElement("span");
+        info.className = over ? "admin-warn" : "";
+        info.title = over
+          ? "已达上限：该用户 AI 已自动停用，调高限额即恢复"
+          : "已用 / 限额（限额 0 或留空 = 不限制）";
+        info.textContent = `${fmtTok(u.tokens_used)} / ${u.token_limit > 0 ? fmtTok(u.token_limit) : "不限"}`;
+        const inp = document.createElement("input");
+        inp.type = "number"; inp.min = "0"; inp.step = "1000";
+        inp.value = u.token_limit > 0 ? u.token_limit : "";
+        inp.placeholder = "不限";
+        inp.title = "TOKEN 限额（用满自动停 AI）";
+        const btnSave = document.createElement("button");
+        btnSave.className = "btn sm ghost"; btnSave.textContent = "设定";
+        const btnReset = document.createElement("button");
+        btnReset.className = "btn sm ghost"; btnReset.textContent = "清零";
+        btnReset.title = "把已用计数清 0（调额周期重新计量）";
+        const lock = !!u.protected;  // 受保护账号不可被后台限额（后端也有兜底）
+        inp.disabled = btnSave.disabled = btnReset.disabled = lock;
+        const saveTok = async () => {
+          const v = inp.value.trim() === "" ? 0 : parseInt(inp.value, 10);
+          if (Number.isNaN(v) || v < 0) { toast("限额请输入不小于 0 的整数", true); return; }
+          btnSave.disabled = true;  // 防连点
+          try {
+            const r = await api(`/api/admin/users/${u.id}/tokens`, { method: "POST", body: { limit: v } });
+            toast(v > 0 ? `限额已设为 ${fmtTok(v)} TOKEN，用满自动停` : "已取消限额（不限量）");
+            u.tokens_used = r.tokens_used; u.token_limit = r.token_limit;
+            info.classList.toggle("over", v > 0 && r.tokens_used >= v);
+            loadAdminUsers();
+          } catch (err) { toast(err.message, true); btnSave.disabled = lock; }
+        };
+        btnSave.onclick = saveTok;
+        inp.onkeydown = e => { if (e.key === "Enter") saveTok(); };
+        btnReset.onclick = async () => {
+          btnReset.disabled = true;  // 防连点
+          try {
+            await api(`/api/admin/users/${u.id}/tokens`, { method: "POST", body: { reset_used: true } });
+            toast("用量计数已清零");
+            loadAdminUsers();
+          } catch (err) { toast(err.message, true); btnReset.disabled = lock; }
+        };
+        const edit = document.createElement("span");
+        edit.className = "admin-token-edit";
+        edit.appendChild(inp); edit.appendChild(btnSave); edit.appendChild(btnReset);
+        tokCell.appendChild(info);
+        tokCell.appendChild(edit);
+      }
+
+      const btnDisable = document.createElement("button");
+      btnDisable.className = "btn sm" + (u.disabled ? "" : " danger");
+      btnDisable.textContent = u.disabled ? "启用" : "停用";
+      btnDisable.disabled = me || !!u.protected;  // 不能停用自己/受保护账号（后端也有兜底）
+      btnDisable.onclick = async () => {
+        // 自绘确认（原生 confirm 阻塞主线程会卡死页面/刷新无效，见 #confirm-modal）
+        if (!u.disabled) {
+          const yes = await confirmModal("停用账号", `确定停用「${u.username}」？停用后其立即无法登录。`);
+          if (!yes) return;
+        }
+        btnDisable.disabled = true;  // 请求中防连点（成功后整表重渲染，无需恢复）
+        try {
+          await api(`/api/admin/users/${u.id}/disable`, { method: "POST", body: { disabled: !u.disabled } });
+          toast(u.disabled ? "已启用" : "已停用");
+          loadAdminUsers();
+        } catch (err) {
+          toast(err.message, true);
+          btnDisable.disabled = me || !!u.protected;  // 失败可重试（自己/受保护行保持禁用）
+        }
+      };
+
+      const btnPwd = document.createElement("button");
+      btnPwd.className = "btn sm";
+      btnPwd.textContent = "重置密码";
+      btnPwd.disabled = !!u.protected;  // 受保护账号不可被后台重置密码（自己改密码走顶栏「修改密码」）
+      btnPwd.onclick = () => openResetPwdModal(u);  // 弹窗输入/生成，保存后回显新密码
+
+      const btnRole = document.createElement("button");
+      btnRole.className = "btn sm ghost";
+      btnRole.textContent = u.role === "admin" ? "撤销管理员" : "设为管理员";
+      btnRole.disabled = me || !!u.protected;  // 不能撤销自己/受保护账号的管理员
+      btnRole.onclick = async () => {
+        try {
+          await api(`/api/admin/users/${u.id}/role`, {
+            method: "POST", body: { role: u.role === "admin" ? "user" : "admin" },
+          });
+          toast("角色已更新");
+          loadAdminUsers();
+        } catch (err) { toast(err.message, true); }
+      };
+
+      // 删除账号：第一问确定删账号；第二问勾选是否连客户数据一起物理删除
+      const btnDel = document.createElement("button");
+      btnDel.className = "btn sm danger";
+      btnDel.textContent = "删除";
+      btnDel.disabled = me || !!u.protected;  // 不能删除自己/受保护账号（后端也有兜底）
+      btnDel.onclick = async () => {
+        // 两段自绘确认（同停用：原生 confirm 阻塞会卡死页面）
+        const first = await confirmModal("删除账号", `确定删除账号「${u.username}」？删除后其立即无法登录，且不可恢复。`);
+        if (!first) return;
+        const purge = await confirmModal(
+          "是否连数据一起删除",
+          `删除「${u.username}」的全部数据（会话/消息/文件/使用记录）？\n\n` +
+          `点「确定」= 连数据一起物理删除（不可恢复）\n点「取消」= 只删账号，数据留在服务器`);
+        btnDel.disabled = true;  // 防连点重复提交（成功后整表重渲染，无需恢复）
+        try {
+          await api(`/api/admin/users/${u.id}/delete`, { method: "POST", body: { purge } });
+          toast(purge ? "账号与数据已删除" : "账号已删除（数据保留）");
+          loadAdminUsers();
+        } catch (err) {
+          toast(err.message, true);
+          btnDel.disabled = me;  // 失败可重试（自己那行保持禁用）
+        }
+      };
+
+      acts.appendChild(btnDisable);
+      acts.appendChild(btnPwd);
+      acts.appendChild(btnRole);
+      acts.appendChild(btnDel);
+      tb.appendChild(tr);
+    });
+    table.appendChild(tb);
+    box.appendChild(table);
+  } catch (err) {
+    box.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+/* ---------- 手机端文件栏抽屉（☰ 呼出/收起，遮罩点按关闭；桌面两者均隐藏） ---------- */
+function initMobileMenu() {
+  const btn = $("btn-menu"), mask = $("menu-mask");
+  if (!btn) return;
+  btn.onclick = () => document.body.classList.toggle("menu-open");
+  if (mask) mask.onclick = () => document.body.classList.remove("menu-open");
+}
+
+/* ---------- 启动 ---------- */
+async function boot() {
+  // 品牌信息（失败用默认值兜底，不阻断启动）
+  try {
+    applyBranding(await api("/api/branding"));
+  } catch (e) {
+    applyBranding({ title: "智能表格助手", logo_text: "AI", primary_color: "#2563eb", llm_mode: "api", llm_configured: false });
+  }
+
+  await initAuth();
+  initMobileMenu();
+
+  document.querySelectorAll(".tab").forEach(t =>
+    t.addEventListener("click", () => {
+      // 从会话标签点回主“会话” → 干净的欢迎页 + 全部文件
+      if (t.dataset.view === "chat" && state.activeTabId) { showMainChat(); return; }
+      switchView(t.dataset.view);
+    }));
+  $("btn-new-conv").addEventListener("click", async () => {
+    try {
+      await createConversation();
+      setSlots([]);  // 新会话从干净槽位开始（不带上一个会话已选的文件）
+    } catch (err) { toast(err.message, true); }
+  });
+  $("chat-form").addEventListener("submit", (e) => { e.preventDefault(); sendChat(); });
+  $("chat-text").addEventListener("input", autoGrow);
+  $("chat-text").addEventListener("keydown", (e) => {
+    // Enter 发送；Shift+Enter 换行；输入法回车上屏不触发发送
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
+  });
+  $("btn-add-slot").addEventListener("click", addSlot);
+
+  // 已登录则直接进主界面
+  try {
+    const me = await api("/api/auth/me");
+    await showApp(me.user);
+  } catch (e) {
+    showAuth();
+  }
+}
+
+boot();

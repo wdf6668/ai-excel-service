@@ -1,0 +1,25 @@
+# AI Excel 计算服务（Docker 可选部署）
+# 前置：项目根目录已有 config.yaml（cp config.example.yaml config.yaml 后填写）
+# 启动：docker compose up -d --build
+# 说明：只映射到 127.0.0.1:8000，外网访问仍走宿主机 nginx + HTTPS（见 docs/deploy_linux.md 第 5 节）
+services:
+  ai-excel:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SERVER_HOST: "0.0.0.0"   # 容器内必须监听 0.0.0.0，否则宿主机端口映射进不来
+      SERVER_PORT: "8000"
+    volumes:
+      # 数据持久化：SQLite 库、客户文件、secret_key、备份 全在宿主机 data/ 目录
+      - ./data:/app/data
+      # 配置只读挂载（LLM Key、注册模式等在宿主机改完 restart 生效）
+      - ./config.yaml:/app/config.yaml:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s

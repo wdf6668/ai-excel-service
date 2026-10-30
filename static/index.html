@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>智能表格助手</title>
+<link rel="stylesheet" href="/static/style.css?v=20261030b">
+</head>
+<body>
+
+<!-- 登录 / 注册 -->
+<div id="auth-view" class="auth-wrap hidden">
+  <div class="auth-card">
+    <div class="auth-logo" id="auth-logo"></div>
+    <div class="auth-tabs">
+      <button class="auth-tab active" data-tab="login">登录</button>
+      <button class="auth-tab" data-tab="register">注册</button>
+    </div>
+    <form id="auth-form">
+      <label>用户名<input type="text" id="auth-username" autocomplete="username" required minlength="2" maxlength="32"></label>
+      <label>密码<input type="password" id="auth-password" autocomplete="current-password" required minlength="6"></label>
+      <label id="auth-invite-wrap" class="hidden">邀请码<input type="text" id="auth-invite" autocomplete="off" maxlength="64" placeholder="向管理员索取"></label>
+      <button type="submit" class="btn primary block" id="auth-submit">登录</button>
+      <p class="auth-msg" id="auth-msg"></p>
+    </form>
+  </div>
+</div>
+
+<!-- 主界面 -->
+<div id="app-view" class="hidden">
+  <header class="topbar">
+    <div class="brand"><button type="button" class="btn ghost" id="btn-menu" title="打开文件菜单">☰</button><span class="brand-logo" id="brand-logo"></span><span id="brand-title"></span></div>
+    <div class="topbar-right">
+      <span class="user-name" id="user-name"></span>
+      <button class="btn ghost" id="btn-chpwd">修改密码</button>
+      <button class="btn ghost" id="btn-logout">退出</button>
+    </div>
+  </header>
+
+  <div id="llm-banner" class="banner hidden">⚠️ 尚未配置大模型接口，AI 聊天与文件处理暂不可用，其余功能正常。请联系管理员开通AI服务。</div>
+
+  <nav class="tabs">
+    <button class="tab active" data-view="chat">会话</button>
+    <span id="session-tabs" class="session-tabs"></span>
+    <button class="tab" id="btn-new-conv" title="新建会话">＋ 新会话</button>
+    <button class="tab" data-view="usage">使用记录</button>
+    <button class="tab hidden" data-view="admin" id="tab-admin">管理</button>
+  </nav>
+
+  <main>
+    <!-- 聊天视图（左侧：文件；右侧：聊天） -->
+    <section id="view-chat" class="view">
+      <aside class="sidebar">
+
+        <!-- 1. 文件槽位（可动态添加多个） -->
+        <div class="side-card">
+          <div class="side-head">处理文件 <span class="muted">可添加多个</span></div>
+          <div id="slot-list" class="slot-list"></div>
+          <button class="btn block" id="btn-add-slot">＋ 添加文件位置</button>
+        </div>
+
+        <!-- 2. 我的文件 -->
+        <div class="side-card">
+          <div class="side-head">我的文件</div>
+          <div id="file-list" class="file-list"></div>
+        </div>
+
+      </aside>
+
+      <div class="chat-panel">
+        <div class="chat-messages" id="chat-messages">
+          <div class="msg assistant"><div class="bubble">你好，请描述你的表格处理需求；上传文件、与 AI 聊清楚需求并确认后，将自动生成结果文件。</div></div>
+        </div>
+        <form class="chat-input" id="chat-form">
+          <textarea id="chat-text" rows="1" placeholder="输入消息…" autocomplete="off"></textarea>
+          <button type="submit" class="btn primary" id="chat-send">发送</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- 使用记录（按天） -->
+    <section id="view-usage" class="view hidden">
+      <div class="card">
+        <h3>使用记录（按天：聊天内容 + 输入输出文件）</h3>
+        <div id="records-days"></div>
+      </div>
+    </section>
+
+    <!-- 管理后台（仅管理员可见） -->
+    <section id="view-admin" class="view hidden">
+      <div class="card">
+        <h3>统一 API 配置 <span class="muted">所有「统一API」客户共用；单独API客户不受影响</span></h3>
+        <div id="admin-llm"><div class="muted">加载中…</div></div>
+      </div>
+      <div class="card">
+        <h3>注册设置 <span class="muted">自由注册 / 邀请码注册 / 关闭注册，保存立即生效</span></h3>
+        <div id="admin-register"><div class="muted">加载中…</div></div>
+      </div>
+      <div class="card">
+        <h3>数据备份 <span class="muted">整站迁移包（部署到别的服务器） · 客户数据包（聊天记录+文件）</span></h3>
+        <div id="admin-backup"><div class="muted">加载中…</div></div>
+      </div>
+      <div class="card">
+        <h3>用户管理 <span class="muted">AI开通 · 停用/启用 · 重置密码 · 角色 · 删除 · 用量</span></h3>
+        <div id="admin-users"><div class="muted">加载中…</div></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer" id="footer"></footer>
+</div>
+
+<!-- 手机端：文件栏抽屉的半透明遮罩（点它收起，仅 ≤640px 显示） -->
+<div id="menu-mask"></div>
+
+<div id="toast" class="toast hidden"></div>
+
+<!-- 通用确认弹窗（替换原生 confirm：不阻塞主线程，F5/页面交互不受影响） -->
+<div id="confirm-modal" class="modal-mask hidden">
+  <div class="modal-box">
+    <h4 id="cfm-title">确认</h4>
+    <p class="muted" id="cfm-text"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="cfm-cancel" type="button">取消</button>
+      <button class="btn primary" id="cfm-ok" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 修改我的密码弹窗（顶栏「修改密码」，管理员与客户同用） -->
+<div id="chpwd-modal" class="modal-mask hidden">
+  <div class="modal-box">
+    <h4>修改我的密码</h4>
+    <label class="llm-field">原密码
+      <input id="chpwd-old" type="password" autocomplete="current-password" placeholder="当前密码"></label>
+    <label class="llm-field">新密码
+      <input id="chpwd-new" type="password" autocomplete="new-password" placeholder="至少 6 位"></label>
+    <label class="llm-field">确认新密码
+      <input id="chpwd-new2" type="password" autocomplete="new-password" placeholder="再输一遍新密码"></label>
+    <div class="modal-actions">
+      <button class="btn ghost" id="chpwd-cancel" type="button">取消</button>
+      <button class="btn primary" id="chpwd-save" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 重置客户密码弹窗（管理后台：输入/生成新密码，保存后回显重置结果） -->
+<div id="reset-modal" class="modal-mask hidden">
+  <div class="modal-box">
+    <h4 id="reset-title">重置密码</h4>
+    <div id="reset-form">
+      <label class="llm-field">新密码（至少 6 位）
+        <input id="reset-new" type="text" autocomplete="off" placeholder="手动输入，或点随机生成"></label>
+      <p class="muted">重置后原密码立即失效，需要把新密码发给客户登录使用。</p>
+      <div class="modal-actions">
+        <button class="btn ghost" id="reset-cancel" type="button">取消</button>
+        <button class="btn ghost" id="reset-gen" type="button">随机生成</button>
+        <button class="btn primary" id="reset-save" type="button">重置</button>
+      </div>
+    </div>
+    <div id="reset-done" class="hidden">
+      <p class="muted">已把该账号密码重置为：</p>
+      <p class="reset-pwd" id="reset-pwd-text"></p>
+      <p class="muted">请复制发给客户，客户下次登录即用此密码。</p>
+      <div class="modal-actions">
+        <button class="btn primary" id="reset-close" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 单独 API 配置弹窗（管理后台：AI开通选「单独API」时弹出） -->
+<div id="llm-modal" class="modal-mask hidden">
+  <div class="modal-box">
+    <h4 id="llm-modal-title">配置单独 API</h4>
+    <label class="llm-field">接口地址
+      <input id="mllm-base" type="text" placeholder="https://api.example.com/v1（留空=用统一配置）"></label>
+    <label class="llm-field">模型名
+      <input id="mllm-model" type="text" placeholder="模型名称（留空=用统一配置）"></label>
+    <label class="llm-field">API Key
+      <span class="key-wrap">
+        <input id="mllm-key" type="password" placeholder="sk-…（必填）">
+        <button type="button" class="eye-btn" id="mllm-key-eye" title="显示 Key">👁</button>
+      </span></label>
+    <p class="muted" id="llm-modal-hint"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="mllm-cancel" type="button">取消</button>
+      <button class="btn" id="mllm-save" type="button">开通</button>
+    </div>
+  </div>
+</div>
+
+<!-- 文件预览弹窗（上传/生成的 Excel 只读完整预览：表头+列类型+全部行，多 sheet 可切换，分片渲染） -->
+<div id="preview-modal" class="modal-mask hidden">
+  <div class="modal-box preview-box">
+    <h4 id="pv-title">文件预览</h4>
+    <div id="pv-tabs" class="pv-tabs hidden"></div>
+    <p class="muted" id="pv-meta">加载中…</p>
+    <div id="pv-scroll" class="pv-scroll"><table id="pv-table"></table></div>
+    <div class="modal-actions">
+      <button class="btn primary" id="pv-close" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v=20261030b"></script>
+</body>
+</html>

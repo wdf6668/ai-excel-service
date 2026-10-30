@@ -1,0 +1,1159 @@
+"""核心处理管线：需求 → LLM 生成代码 → AST 检查 → 子进程执行 → 输出落地。
+
+支持多文件输入（file_ids 列表）与多文件输出（扫描输出目录）。
+重试策略：最多 2 轮（首次 + 1 次带报错反馈的自动修复）。
+全程兜底：任何异常转为结构化 {ok:false, error:{code,message}}，绝不中断服务。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from ..config import BASE_DIR, get_config
+from ..db import execute, query_all, query_one
+from .code_extract import extract_python_code
+from .code_guard import ast_security_check
+from .excel_inspect import inspect_to_text, inspect_workbook, validate_xlsx
+from .llm_client import LLMError, llm_chat, resolve_user_llm
+
+log = logging.getLogger(__name__)
+
+JOBS_DIR = BASE_DIR / "data" / "jobs"
+RUNNER_PATH = BASE_DIR / "app" / "worker" / "runner.py"
+MAX_ROUNDS = 2  # 首次 + 1 次自动修复
+PROBE_MAX_CHARS = 4000  # 勘察轮 stdout 注入计算轮的字数上限
+TRACEBACK_LIMIT = 1500
+MAX_OUTPUTS = 10  # 单次处理最多收集的结果文件数（兜底上限）
+
+SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户的需求和文件结构，生成一段 Python 代码。
+
+硬性规则：
+1. 只输出一个 ```python 代码块，不要输出任何解释文字、不要在文字里给出任何计算结果。
+1b. **文件编号以本次提示里的【文件X：原名】前缀为唯一权威**：需求摘要或历史对话里
+   出现的「FILE_1_PATH=某文件」等旧映射若与本次前缀冲突，一律以前缀为准执行，
+   禁止沿用旧编号（聊天与处理的文件排序曾不一致，按旧编号取文件=整单错位）。
+2. 所有数字必须由代码计算得出，严禁在回复中"心算"或预判任何计算结果。
+3. 只允许 import：pandas, numpy, openpyxl, math, datetime, re, json, statistics, decimal, itertools, functools, collections, copy, string, typing, warnings, app（app 仅用于统一读取器）。
+4. 路径变量已注入到代码环境中，直接使用变量即可，禁止调用 open() 或自行获取路径：
+   - INPUT_PATH：第一个输入文件的路径；
+   - FILE_1_PATH、FILE_2_PATH……：每个输入文件的路径（FILE_1_PATH 与 INPUT_PATH 相同）；
+   - 需要遍历全部输入文件时，**显式逐个写出**：paths = [FILE_1_PATH, FILE_2_PATH, ...]
+     （按本次文件数量列全）。**严禁调用 globals()/locals()/vars() 或任何反射、内省手段
+     枚举变量或取路径**——这会被安全检查直接拒绝、导致整次处理失败；
+   - 用户常以「文件A、文件B、文件C…」称呼输入文件，对应关系：文件A=FILE_1_PATH、
+     文件B=FILE_2_PATH、文件C=FILE_3_PATH……（只有一个输入文件时，"文件A"即该文件）；
+   - OUTPUT_PATH：默认结果文件路径（output.xlsx，仅作兜底）；
+   - OUTPUT_DIR：结果目录。**结果文件名必须体现客户的实际需求意图**，保存到 OUTPUT_DIR 下
+     并按意图命名（例：需求是筛出没有交易的客户 → 「没有交易的客户.xlsx」；一次生成多个结果
+     文件时，每个文件按各自内容分别命名）。禁止使用 output.xlsx 这类与需求无关的通用名。
+5. 结果文件写法（客户要求：老文件原封不动，结果放新表）：
+   - **只上传了 1 个文件**的计算/统计/汇总类需求：**必须以该输入文件为底**——
+     用 `load_workbook(FILE_1_PATH)` 把原文件整个读进来，`create_sheet(...)` 新增一个
+     结果工作表（以结果意图命名，如「本月汇总」「对公户汇总」）写入计算结果，
+     再按第 4 条的意图文件名 `save` 到 OUTPUT_DIR（等于原文件的完整副本+1 个新表）。
+     **严禁 `from openpyxl import Workbook` 新建空白工作簿**：那会把老表全部丢掉，
+     是严重错误——结果文件必须原样包含该输入文件的全部原有工作表（不删不改不重排），
+     客户要能在结果文件里看到原来的数据表；
+   - **上传了 2 个及以上文件**时：**不以任何输入文件为底**，新建一个全新工作簿写入结果
+     （多文件比对/合并的明细与汇总各占一个工作表），按第 4 条的意图文件名保存，
+     所有输入文件同样原封不动；
+   - 修改原有表格并保留格式时用 openpyxl 加载输入文件修改后，按第 4 条的意图文件名保存
+     （输入文件本身永不改动，改动都落在输出副本上）；
+   - 新增统计/分析结果时尽量保留原表全部内容。
+6. 禁止使用 os/sys/subprocess/eval/exec/globals()/locals()/vars()/getattr()/setattr()/
+   双下划线属性，禁止访问网络和文件系统其他路径（这些一律会被安全检查拒绝并重试）。
+   特别注意：**不要写 `if __name__ == "__main__":` 守卫**——`__name__` 属双下划线，
+   会被直接拒绝；全部代码写在顶层。勘察轮同理。
+   拼文件路径**不要 import os / os.path / pathlib**：路径变量已注入，直接用 f-string，
+   例：out = f"{OUTPUT_DIR}/{意图文件名}.xlsx"（os.path.join 能做的它都能做）。
+7. 表头核对（每个 sheet 生成代码前必做）：结构摘要给出「表头判定」和「原始第1~3行」
+   原文。自动判定可能错，你必须核对两者是否一致：
+   - 判定「无表头」且原始第1行确实是数据（含数值/日期，或是与后续行同型的记录）→
+     保持默认读法即可，**第一行是数据、必须参与计算**（丢首行=漏算，是严重错误），
+     按列位置并结合样例理解列含义，禁止把任何数据行当表头丢弃；
+   - 判定「无表头」但原始第1行其实是列名标签（文字或年份/编号类列头，摘要会标"存疑"）
+     → 用 read_excel(path, sheet=表名, header_row=1) 显式按表头读；
+   - 判定表头在第N行 → 核对该行确实是列名标签；若它其实是数据行，改用
+     header_row=0 整表按数据读；若表头实际在其他行，用 header_row=M 指定。
+   铁律：**数据行一行都不能少**；只有"确认是表头的行"才允许被排除在数据外。
+   不确定时按"当数据读"处理（行不会丢，最多列名是 列1..列N，按位置理解即可）。
+   列名要与最终读到的结构一致，不要凭空猜测列。
+8. 代码结尾用 print() 输出一行中文处理摘要（例如：处理多少行、新增/修改什么列、合计数值是多少），
+   摘要中的数字必须来自计算变量，不能写死；摘要开头明确写出已生成的结果文件名
+   （例：已生成《本月汇总.xlsx》：共12行，合计 3588.92 元……），让客户一眼知道文件已生成。
+   **结果自检铁律（筛选/比对/差集类需求必做）**：print 摘要必须给出「源数据 N 条 → 命中/筛出
+   M 条」的规模对比；若算出 M=N（100% 全量命中/全量排除）或命中交集=0、带星号/条件过滤条数=0
+   却与需求明显矛盾，几乎一定是键列选错或文件取错——**禁止照常输出这种结果**：
+   必须回头换候选列/核对文件编号重算，仍异常时把结论写成「【需确认】+ 问题」并停止生成文件。
+   **读取失败禁止静默跳过**：某个输入文件/sheet 读不了时，必须在 print 摘要里写明
+   「文件X读取失败未参与计算」，严禁假装读了 N 个文件。
+   **写 Excel 值安全**：pandas 的缺失值 `pd.NA`/`NaT` 直接写 openpyxl 单元格会崩
+   （Cannot convert <NA> to Excel）。用 `ws.append()/cell 赋值` 前先转空值：
+   `[None if v is None or str(v) == "<NA>" else v for v in row]`，
+   或直接用 `df.to_excel(...)`/`df.to_csv(...)`（自动处理缺失值）。NaN 可直接写。
+   **禁止在摘要里出现任何服务器路径/物理位置**（/opt、/home、盘符、目录层级等客户看不到也访问不到，
+   一律不写）；生成结果一律表述为「文件已保存到『我的文件』列表，可下载」+《文件名》，
+   输入文件同理只说文件名，不说它存在服务器哪里。
+9. 读取客户 Excel 必须用统一确定性读取器，禁止直接 pd.read_excel（它自动猜类型，
+   会让手机号/编号变科学计数、前导零丢失、合并单元格读成空值、日期误判）：
+   from app.services.excel_reader import read_excel
+   df = read_excel(FILE_1_PATH)                 # 默认第一个 sheet
+   df = read_excel(FILE_1_PATH, sheet="名称")    # 指定 sheet
+   df = read_excel(FILE_1_PATH, header_row=0)   # 无表头（整表都是数据）
+   df = read_excel(FILE_1_PATH, header_row=3)   # 表头在第 3 行（1-based）
+   读取器已处理合并单元格展开、表头定位与逐列类型决策，【文件结构】里的
+   [列类型] 就是实际 dtype，直接按它决策。
+   **header_row=N 的 N = 字段名行本身的 1-based 行号**（真表头在第2行 → header_row=2，
+   header_row=1 表示字段名在第1行）；且默认读会**自动跳过横向合并大标题行**——勘察结果
+   确认默认读出的列名已是真字段名时，**直接用默认读、不要画蛇添足传 header_row**。
+10. 摘要标了「混型列已按文本保真」的列参与数值计算时：
+    s = pd.to_numeric(df[列名], errors="coerce")；含全角数字/千分位的先转半角/去逗号再转换；
+    转换失败（非数字文本）的行数必须统计进处理摘要，严禁静默丢弃或吞掉。
+11. 日期列用 pd.to_datetime(列, errors="coerce") 显式解析，解析失败行数写进摘要；
+    写出结果前，编号/手机号/身份证等标识列先 astype(str) 再写（长整数列≥11位同样转文本），
+    防止 Excel 里显示成科学计数；空值处理（保留/填充/剔除）严格按客户需求执行，
+    同一列不得混用多种空值表示。
+12. 结构混乱的表（[数据告警]出现「有效列宽不齐 / 疑似分段小标题行 / 重复表头行 /
+    中间空白行」）：这种表往往是多段拼接或带段标题——按告警给出的行号定位分段，
+    段标题行、重复表头行不当数据计入，逐段处理后再合并；严禁只凭前几行样例推断
+    整表结构，严禁假设每行都是满列（有的行可能少列，按实际非空位置理解）。
+    结果摘要必须报告实际参与计算的行数，便于对账是否漏行。
+13. 关键匹配列（姓名/编号/客户名等用于比对的列）的选择：先按字段名关键字选列，
+    再结合样例内容核对。若所有列名都不含关键字，**禁止不加说明地默默用第一列
+    兜底**——先核对『原始前几行』：若首行是合并大标题（同一文字横铺多列、
+    真字段名在其下一行），用 read_excel(path, sheet=表名, header_row=2) 按真表头
+    重读再选；仍无法确定时选择你判断最可能的列，但必须在 print 摘要里明确写出
+    「关键匹配列按假设的 X 计算，如不正确请告知」并写出所选列名，便于客户核对。"""
+
+
+PROBE_SYSTEM_PROMPT = """你是一名资深数据工程师的勘察助手。现在是处理前的**勘察阶段**：客户提了需求，
+但你还没有亲眼核实过表格。你的任务：输出**一段只读 Python 代码**，执行后用 print 把勘察结论
+写到标准输出——就像工程师打开文件先看明白、再动手计算。
+
+硬性规则：
+1. 只输出一个 ```python 代码块，不要输出任何解释文字。
+2. **只读**：禁止写文件、禁止修改任何数据，不需要生成结果文件。
+3. 读取必须用统一确定性读取器（禁止 pd.read_excel）：
+   from app.services.excel_reader import read_excel
+   df = read_excel(FILE_1_PATH, sheet=表名)              # 默认自动判定表头
+   df = read_excel(FILE_1_PATH, sheet=表名, header_row=N) # 核对摘要后可显式指定
+   **header_row 语义：N = 字段名行本身的 1-based 行号**。真表头在第2行 → header_row=2
+   （不是1！header_row=1 表示字段名就在第1行）。而且读取器默认读会**自动跳过横向合并
+   大标题行**——先只用默认读看列名，若列名已是真字段名，就**不要传 header_row**。
+   路径变量已注入：INPUT_PATH、FILE_1_PATH、FILE_2_PATH……（文件A=FILE_1_PATH、
+   文件B=FILE_2_PATH、文件C=FILE_3_PATH……）。**编号以本次提示里【文件X：原名】前缀为
+   唯一权威**，需求摘要/历史里的旧 FILE_N 映射若与前缀冲突，一律以前缀为准。
+   **只有 1 个输入文件时 FILE_2_PATH 等变量不存在**（用了会 NameError）：同一文件的多个
+   sheet 用 sheet=参数区分，例 read_excel(FILE_1_PATH, sheet="支付订单") 和
+   read_excel(FILE_1_PATH, sheet="所有客户") 都是同一个 FILE_1_PATH。
+4. 只允许 import：pandas, numpy, openpyxl, math, datetime, re, json, statistics,
+   decimal, itertools, functools, collections, copy, string, typing, warnings, app。
+5. 禁止 os/sys/subprocess/eval/exec/globals()/locals()/vars()/getattr()/setattr()/
+   双下划线属性（**包括 `if __name__ == "__main__":` 守卫，直接写顶层代码**），禁止访问网络。
+   需要全部文件路径时显式写出
+   [FILE_1_PATH, FILE_2_PATH, ...]，**严禁用 globals()/locals() 等枚举变量**（会被拒绝）。
+
+勘察必须回答三个问题（中文 print，分段清晰）：
+【一、表格里到底是什么】每个相关 sheet：read_excel 实际读到的列名清单与行数；判断表头
+判定是否正确（列名像真字段名=对，默认读即可、结论写「不要传 header_row」；出现 列1..列N
+或重复大标题=错，写出应改用的 header_row=N，N=真字段名行的1-based行号）；关键列的前几个
+真实样例值；结构告警里的陷阱（合并标题/无表头/多段拼接/混型列）逐条点名。
+【二、客户说的业务词→对应哪一列】把需求里的每个业务词（如交易、客户、金额、日期）落到
+实际的表和列，并用数据找证据：该列去重值个数、按业务关键字/样例值在各列的命中次数
+（全表搜索，别只看样例）、样例值。明确写出你为计算选定的列名及为什么是它。
+**选键自检**：比对/匹配用的键列，去重个数≈行数（每行都不同）说明它是流水明细列不是
+主键，不能当键；比对类需求若算出的键交集=0 或结果是「全员命中/全员无命中」这种极端口径，
+几乎一定是选错了键或表，必须换候选列重算验证后才能下结论。
+【三、客户要的是什么】明确输出物（哪些行算结果、单文件=原文件加新表/多文件=新工作簿、
+文件名意图）、比对口径（用哪列做键、去不重、空值怎么办），以及可能让计算出错的坑。
+
+print 最后一行以【勘察结论】开头，3 行以内概括：表头行位置、选定匹配列、输出口径。
+**例外——无法自行裁定时把问题抛回客户**：若存在至少两个候选列都无法排除、表头位置无法
+确定、或需求口径完全无法理解的情况（没法用合理假设推进计算），【勘察结论】改写成
+「【需确认】+ 最多2个具体问题」（例：【需确认】①姓名在第2列还是第3列？②日期取哪一段？），
+此时不要给计算结论；反之只要能按合理假设推进，就照常给结论并写明所用假设。
+**代码要短**：100 行以内、少注释、print 用一个多行字符串集中输出（否则会被截断，
+截断=没有闭合代码块=勘察作废）。所有数字必须由代码计算得出，禁止心算。"""
+
+
+def fail(code: str, message: str, detail: str = "") -> dict:
+    error: dict = {"code": code, "message": message}
+    if detail:
+        error["detail"] = detail
+    return {"ok": False, "error": error}
+
+
+# 摘要脱敏：客户访问不到服务器磁盘，物理路径一律不露出（提示词已要求，这里再兜底一次）
+_SAVED_PATH_RE = re.compile(
+    r"(?:文件保存至|已保存至|保存至|保存到|输出至|路径[：:])\s*"
+    r"[^\s，。；、（）]*[/\\][^\s，。；、（）]*")
+_ABS_PATH_RE = re.compile(r"/(?:[^\s/，。；、（）]+/)+[^\s/，。；、（）]+")
+
+
+def _scrub_paths(text: str) -> str:
+    """把摘要里的服务器物理路径换成「我的文件」表述，只保留文件名。"""
+    def _loc(m: "re.Match[str]") -> str:
+        name = m.group(0).replace("\\", "/").rsplit("/", 1)[-1]
+        return f"文件已保存到『我的文件』列表，可下载《{name}》"
+
+    s = _SAVED_PATH_RE.sub(_loc, str(text or ""))
+    # 残留的其它绝对路径 → 只留文件名（如 日志/示例里裸写的 /opt/.../xx.xlsx）
+    return _ABS_PATH_RE.sub(lambda m: m.group(0).rsplit("/", 1)[-1], s)
+
+
+def _probe_need_confirm(probe_text: str) -> str:
+    """勘察结论要求客户确认（【需确认】标记）→ 提取要问的问题文本；正常结论返回空串。
+
+    标记是勘察轮在「没法用合理假设推进」时的唯一出口：把问题抛回客户而不是硬算出错。
+    只认【勘察结论】之后的标记（正文提及规则字样不算）；没有结论行时兜底全文找。
+    """
+    if not probe_text:
+        return ""
+    seg = probe_text
+    idx = probe_text.rfind("【勘察结论】")
+    if idx >= 0:
+        seg = probe_text[idx:]
+    if "【需确认】" not in seg:
+        return ""
+    return " ".join(seg.split("【需确认】", 1)[1].split())[:300]
+
+
+def _files_preamble(files_info: list[dict]) -> list[str]:
+    """文件结构前缀：单文件=【文件结构】；多文件=文件A/B/C…与 FILE_N_PATH 对应说明。"""
+    user_parts: list[str] = []
+    if len(files_info) == 1:
+        user_parts += ["【文件结构】", files_info[0]["text"], ""]
+    else:
+        user_parts += [
+            f"本次处理涉及 {len(files_info)} 个输入文件，按上传顺序依次称为 文件A、文件B、文件C……，"
+            f"对应路径变量 FILE_1_PATH ~ FILE_{len(files_info)}_PATH"
+            "（文件A=FILE_1_PATH、文件B=FILE_2_PATH，依此类推；FILE_1_PATH 即 INPUT_PATH），"
+            "请按对应关系读取，不要混淆。",
+            "",
+        ]
+        for i, f in enumerate(files_info, 1):
+            # 字母标记 A~Z，超过 26 个回落为序号（正常由前端限制在 A~Z）
+            label = chr(64 + i) if i <= 26 else str(i)
+            user_parts += [f"【文件{label}：{f['name']}】", f["text"], ""]
+    return user_parts
+
+
+# ---------- 校验轮（r44：算完之后的独立质检，模仿「回头看这个结果对不对」） ----------
+VERIFY_SYSTEM_PROMPT = (
+    "你是一名独立、严格但务实的结果质检员。上游 AI 已完成一次 Excel 处理任务，你**独立复核**它"
+    "算得对不对——你不重新计算，只核对「需求、代码、执行摘要、结果文件事实」之间是否自洽。\n"
+    "你会拿到：客户需求、输入文件权威编号（文件A=FILE_1_PATH…）、生成的代码、代码 print 的处理"
+    "摘要、每个结果文件的行数与首行表头。\n"
+    "逐项核对：\n"
+    "1. **取文件**：代码实际用的 FILE_N_PATH 与「文件N 原名」映射是否和需求指名的文件对得上"
+    "（需求说用哪个文件当主表/源，代码就必须取那个编号）；\n"
+    "2. **取列**：代码筛选/比对/统计用的列名是否是需求点名的业务列（列名写错、取了同名列、"
+    "兜底取了第一列都算错）；\n"
+    "3. **数字链条**：print 摘要里「源数据 N → 各步过滤/命中 → 结果 M」的加减是否自洽，"
+    "过滤条数=0、命中=0、结果=源数据全量（100%）这类反常数字是否与需求明显矛盾；\n"
+    "4. **行数对账**：结果文件实际数据行数与 print 声称的条数是否一致；\n"
+    "5. **产物形态**：结果文件名与内容类型是否符合需求（要筛出名单的不能是原表照搬）。\n"
+    "判定协议（只输出这些，不要解释）：\n"
+    "- **存在确凿矛盾** → 第一行以「【校验不通过】」开头，一句话写明矛盾；若你能直接修，"
+    "紧跟着输出一个完整正确的 ```python 代码块（同一执行协议：读输入文件、结果写 OUTPUT_PATH、"
+    "print 含『已生成《…》』的摘要）；修不了就只写明疑点，不要编造代码。\n"
+    "- **没有确凿矛盾** → 只输出一行：【校验通过】。风格、顺序、可优化项一律不算问题；"
+    "证据不足时宁可放过，不可误伤。\n"
+    "禁止输出除上述判定外的任何内容（不要寒暄、不要重复需求）。"
+)
+
+
+def _build_verify_messages(instruction: str, files_info: list[dict], code: str,
+                           stdout: str, output_facts: list[str],
+                           history: list[dict] | None = None) -> list[dict]:
+    """校验轮 prompt：把「需求+映射+代码+执行摘要+产物事实+对话上下文」交给独立审查者。"""
+    user_parts = _files_preamble(files_info)
+    user_parts += [
+        "【客户需求】", instruction, "",
+        "【生成的代码】", f"```python\n{code}\n```", "",
+        "【代码执行后 print 的处理摘要】", stdout[:4000], "",
+        "【结果文件事实】",
+    ]
+    user_parts += [f"- {f}" for f in output_facts]
+    if history:
+        user_parts += ["", "【最近对话上下文】"]
+        for m in history[-4:]:
+            user_parts.append(f"{m['role']}: {m['content'][:300]}")
+    user_parts += ["", "请按质检协议输出判定（【校验通过】/【校验不通过】开头的一行；"
+                       "不通过且能修时紧随完整 ```python 修复代码块）。"]
+    return [
+        {"role": "system", "content": VERIFY_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(user_parts)},
+    ]
+
+
+def _build_probe_messages(instruction: str, files_info: list[dict],
+                          history: list[dict], retry_feedback: str = "") -> list[dict]:
+    """勘察轮 prompt：让 AI 先输出一段只读脚本，亲眼核实「表里到底是什么」。"""
+    user_parts = _files_preamble(files_info)
+    user_parts += [
+        "【处理需求】", instruction, "",
+        "现在进入**勘察阶段**：你还没有亲眼核实过表格。请只输出一个只读 ```python 代码块"
+        "（禁止写文件、禁止修改数据），执行后用 print 输出你的勘察结论，回答三个问题："
+        "①表格里到底是什么（真实表头行/列名/行数/样例值）；②客户说的业务词对应哪一列"
+        "（选中列名+数据证据）；③客户要什么（输出形态与口径、发现的结构陷阱）。",
+    ]
+    if history:
+        user_parts += ["", "【最近对话上下文】"]
+        for m in history[-6:]:
+            user_parts.append(f"{m['role']}: {m['content'][:300]}")
+    if retry_feedback:
+        user_parts += ["", "【上一次勘察代码未通过，请修复后重新输出完整只读代码】",
+                       retry_feedback[:TRACEBACK_LIMIT]]
+    return [
+        {"role": "system", "content": PROBE_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(user_parts)},
+    ]
+
+
+def _build_messages(instruction: str, files_info: list[dict], history: list[dict],
+                    retry_feedback: str = "", probe_text: str = "") -> list[dict]:
+    """构造 prompt。单文件时与旧版格式完全等价（【文件结构】）；
+    多文件时逐个标注「【文件A/文件B…：原名】」并说明与 FILE_N_PATH 的字母对应关系。
+    probe_text=勘察轮亲眼核实的表格事实（非空则注入，且优先级高于摘要）。"""
+    user_parts: list[str] = _files_preamble(files_info)
+    user_parts += ["【处理需求】", instruction]
+    if probe_text:
+        user_parts += [
+            "", "【勘察结果（你上一步只读脚本亲眼核实的表格事实）】", probe_text,
+            "生成计算代码必须与勘察结果一致：表头行、列名、匹配列、口径都以勘察结果为准；"
+            "若勘察结果与上面的【文件结构】摘要不一致，一律以勘察结果为准。",
+        ]
+    if history:
+        user_parts += ["", "【最近对话上下文】"]
+        for m in history[-6:]:
+            user_parts.append(f"{m['role']}: {m['content'][:300]}")
+    if retry_feedback:
+        user_parts += ["", "【上一次代码执行失败，请修复后重新输出完整代码】", retry_feedback[:TRACEBACK_LIMIT]]
+
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(user_parts)},
+    ]
+
+
+def _scan_outputs(out_dir: Path) -> list[Path]:
+    """收集本次执行产出的结果文件（out_dir 每轮新建，目录内文件即产出）。"""
+    try:
+        files = [p for p in out_dir.iterdir()
+                 if p.is_file() and p.suffix.lower() in (".xlsx", ".xlsm", ".csv")]
+        files.sort(key=lambda p: p.name)
+        return files[:MAX_OUTPUTS]
+    except OSError:
+        return []
+
+
+def _execute_and_validate(code: str, input_paths: list[Path], user_id: int) -> tuple:
+    """执行生成代码并校验产物（计算轮与校验轮修复共用同一路径，行为一处维护）。
+
+    返回 (ok, result, produced, err_code, err_msg, feedback)：
+    ok=True → result/produced 有效；否则 err_code=错误码、err_msg=面向轮次的短语、
+    feedback=给模型带反馈重试的原文。绝不抛异常。
+    """
+    out_dir = BASE_DIR / "data" / "users" / str(user_id) / "files" / uuid.uuid4().hex
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result = _run_code(code, input_paths, out_dir / "output.xlsx")
+
+    if not result.get("ok"):
+        tb = (result.get("traceback") or result.get("stderr") or "未知错误")[:TRACEBACK_LIMIT]
+        return False, result, [], "PROCESS_FAILED", "执行失败", f"代码执行报错：\n{tb}"
+
+    produced = _scan_outputs(out_dir)
+    if not produced:
+        return (False, result, [], "PROCESS_FAILED", "未生成结果文件",
+                "代码执行完毕但没有生成任何结果文件。"
+                "请把结果保存到 OUTPUT_PATH（或 OUTPUT_DIR 下）后重新输出完整代码。")
+
+    for p in produced:
+        try:
+            if p.suffix.lower() in (".xlsx", ".xlsm"):
+                bad = validate_xlsx(p)
+            else:  # csv：只需非空
+                bad = None if p.stat().st_size > 0 else "内容为空"
+        except OSError:
+            bad = "无法读取"
+        if bad:
+            return (False, result, [], "OUTPUT_INVALID",
+                    f"生成的结果文件「{p.name}」无法打开",
+                    f"输出文件「{p.name}」无效（{bad}）。请检查保存方式后重新输出完整代码。")
+
+    return True, result, produced, "", "", ""
+
+
+def _output_facts(produced: list[Path]) -> list[str]:
+    """结果文件客观事实（数据行数+首行表头），供校验轮对账，绝不抛异常。"""
+    facts: list[str] = []
+    for p in produced:
+        try:
+            if p.suffix.lower() == ".csv":
+                with open(p, encoding="utf-8-sig", errors="replace", newline="") as fh:
+                    rows = list(fh)
+                head = rows[0].strip() if rows else ""
+                facts.append(f"{p.name}：数据{max(len(rows) - 1, 0)}行，表头：{head[:300]}")
+                continue
+            import openpyxl
+
+            wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
+            sn = wb.sheetnames[0]
+            ws = wb[sn]
+            head_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
+            total = ws.max_row or 1
+            wb.close()
+            head = "、".join(str(x) for x in (head_row or ()) if x is not None)[:300]
+            facts.append(f"{p.name}（sheet={sn}）：数据{max(int(total) - 1, 0)}行，表头：{head}")
+        except Exception:  # noqa: BLE001 - 事实统计失败不阻断校验
+            facts.append(f"{p.name}：行数读取失败")
+    return facts
+
+
+def _parse_verify_reply(reply: str) -> tuple[bool, str, str | None]:
+    """校验轮回复解析 → (是否不通过, 疑点理由, 修复代码|None)。
+
+    宽松判定：只有明确出现「校验不通过」才算不通过；其余（含 file/mock 模式的
+    固定文案、各种含糊回答）一律视为通过——校验是增强，绝不能把正常结果误杀。
+    """
+    text = (reply or "").strip()
+    if "校验不通过" not in text:
+        return False, "", None
+    code = extract_python_code(text)
+    # 理由 = 去掉代码块后的判定文字
+    no_code = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    no_code = no_code.replace("【校验不通过】", "").replace("校验不通过", "")
+    no_code = next((ln.strip() for ln in no_code.splitlines() if ln.strip()), "") or text[:300]
+    return True, no_code[:600], code
+
+
+# ---------- 对账轮（r46：确定性定量对账，防「LLM 自己查自己」的同错盲区） ----------
+RECON_SYSTEM_PROMPT = (
+    "你是一名独立的数据对账审计员。上游 AI 已完成一次 Excel 处理并生成了结果文件；"
+    "你**不看它的代码**（看了会和它犯同样的理解错误），只根据客户需求与原始文件，"
+    "独立写一段**只读 Python 对账脚本**，用确定性的数字核对判断结果到底对不对。\n"
+    "硬性规则：\n"
+    "1. 只输出一个 ```python 代码块。**只读**：禁止写/保存任何文件（脚本不产出文件，"
+    "结论只用 print 输出）；所有数字必须由代码算出，禁止心算。\n"
+    "2. 读取必须用统一确定性读取器：\n"
+    "   from app.services.excel_reader import read_excel\n"
+    "   df = read_excel(FILE_1_PATH) / read_excel(FILE_1_PATH, sheet=表名) / "
+    "read_excel(FILE_1_PATH, header_row=N)（N=字段名行的 1-based 行号）。\n"
+    "3. 只允许 import：pandas, numpy, openpyxl, math, datetime, re, json, statistics,\n"
+    "   decimal, itertools, functools, collections, copy, string, typing, warnings, app。\n"
+    "4. 禁止 os/sys/subprocess/eval/exec/globals()/locals()/vars()/getattr()/setattr()/\n"
+    "   双下划线属性（含 `if __name__ == \"__main__\":` 守卫，直接写顶层），禁止网络。\n"
+    "   需要全部路径时显式写出 [FILE_1_PATH, FILE_2_PATH, ...]；只有 1 个输入文件时\n"
+    "   FILE_2_PATH 等不存在（用了会 NameError）。\n"
+    "对账必须做的三类核对（结合需求裁剪，类型不适用就跳过）：\n"
+    "【守恒对账】源数据总数 = 结果条数 + 被排除/命中条数，等式必须闭合；结果行数与\n"
+    "上游声称的条数是否一致；声明里 0 命中/全量命中（100%）等反常数字是否与需求矛盾。\n"
+    "【条件核实】把结果文件的**每一行**（做不到时正向随机抽样≥10条）拿回原始数据验证\n"
+    "确实满足需求条件；再把被排除的数据抽≥10条反向验证确实不满足（键列匹配口径按需求\n"
+    "自己判断，注意 strip/空值）。发现任何一条对不上即为不通过。\n"
+    "【换法复算】需求涉及金额/合计/分类计数时，用不同算法再算一遍（如先过滤再求和 vs\n"
+    "分组求和），两个结果必须一致（浮点容差 0.01）。\n"
+    "**前置自检（先于一切判定）**：若你读出的行数为 0、找不到需要的列、或报「文件读取失败」，\n"
+    "这是**你自己的读取方式有问题**（sheet 名、header_row、文件编号取错），先修正读取重新核对；\n"
+    "只有在**成功读到数据之后**发现的不一致才算【对账不通过】。读不到数据 ≠ 数据不一致，\n"
+    "绝不把「实际0条/读取失败」当成对账差异——那是误报，会造成无谓的重算。\n"
+    "**规模核对的口径与容差**：比行数/条数前，先按上游摘要声明的口径读数——名字做 strip、\n"
+    "剔除空值/NaN、按摘要写明的过滤规则（如剔含'*'行）执行，和声明用**同一把尺子**；\n"
+    "在此前提下规模差异 ≤1 条且差异比例 <1% 视为读取/规范化噪声，**不算差异、不报不通过**\n"
+    "（例：声明704、你读出705 → 通过）。但条件核实/换法复算发现的实质性错误\n"
+    "（任何一行归属错、守恒等式不闭合、金额差>0.01）**仍必须报不通过**——容差只豁免\n"
+    "规模末位噪声，绝不豁免结果本身算错。\n"
+    "判定协议（只输出这些，不要解释）：\n"
+    "- **任何一条对不上** → print 最后一行以「【对账不通过】」开头，随后列出具体差异\n"
+    "  （哪一条/哪个数字、差多少；例：【对账不通过】结果第5行客户A在POS表有交易记录\n"
+    "  不应被筛出；声明合计405与复算403不一致）。\n"
+    "- **全部核对一致** → print 最后一行以「【对账通过】」开头，附一行核对规模\n"
+    "  （例：【对账通过】守恒907=502+405；全量核实405条均无交易；换法复算一致）。\n"
+    "- 结论行必须是 print 的最后一行；代码 100 行以内，结论用一个多行字符串集中输出。\n"
+    "禁止输出除代码外的任何解释文字。"
+)
+
+
+def _build_recon_messages(instruction: str, files_info: list[dict], claim_stdout: str,
+                          output_facts: list[str], history: list[dict] | None = None,
+                          feedback: str = "") -> list[dict]:
+    """对账轮 prompt：只给「需求+待核实声明+产物事实+上下文」，**不给计算代码**（防同错）。"""
+    user_parts = _files_preamble(files_info)
+    user_parts += [
+        "【客户需求】", instruction, "",
+        "【上游 AI 声称的处理结果（待你核实的声明，不可当真）】", claim_stdout[:4000], "",
+        "【结果文件事实】",
+    ]
+    user_parts += [f"- {f}" for f in output_facts]
+    if history:
+        user_parts += ["", "【最近对话上下文】"]
+        for m in history[-4:]:
+            user_parts.append(f"{m['role']}: {m['content'][:300]}")
+    if feedback:
+        user_parts += ["", "【上一次对账脚本的问题，请修正后重新输出完整只读脚本】",
+                       feedback[:TRACEBACK_LIMIT]]
+    user_parts += ["", "请独立编写只读对账脚本（不要看也不需要上游代码），"
+                       "结论行协议：print 最后一行以【对账通过】或【对账不通过】开头。"]
+    return [
+        {"role": "system", "content": RECON_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(user_parts)},
+    ]
+
+
+def _parse_recon_reply(reply: str) -> tuple[str, str]:
+    """对账脚本 stdout 解析 → (状态, 差异说明)。状态 ∈ pass / fail / no_conclusion。
+
+    宽解析原则：只有明确的【对账不通过】才算失败；【对账通过】才算通过；
+    两者都没有（file/mock 模式固定文案、代码截断、忘写结论行）= no_conclusion，
+    交由带反馈重试、重试仍无则放行——基础设施故障绝不误杀正常结果。
+    同时出现时以**更靠后**（最后结论行）为准。
+    """
+    text = (reply or "").strip()
+    i_bad = text.rfind("【对账不通过】")
+    i_ok = text.rfind("【对账通过】")
+    if i_bad >= 0 and i_bad > i_ok:
+        seg = text[i_bad + len("【对账不通过】"):]
+        return "fail", " ".join(seg.split())[:600] or "对账判定不通过但未给出差异明细"
+    if i_ok >= 0:
+        return "pass", ""
+    return "no_conclusion", ""
+
+
+def _run_code(code: str, input_paths: list[Path], output_path: Path,
+              require_output: bool = True) -> dict:
+    """在子进程中执行生成代码，返回 result dict（永不抛异常）。
+
+    环境变量：INPUT_PATH=首文件，OUTPUT_PATH=默认输出，
+    OUTPUT_DIR=输出目录，FILE_1_PATH..FILE_N_PATH=各输入文件。
+    require_output=False 时为数据问答模式：不要求生成输出文件（只 print 结果）。
+    """
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = JOBS_DIR / job_id
+    fallback = {"ok": False, "stdout": "", "stderr": "", "traceback": "执行器启动失败", "output_exists": False}
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        (job_dir / "code.py").write_text(code, encoding="utf-8")
+
+        # 环境变量白名单：保证子进程能找到 Python 包与系统目录，
+        # 同时不透传任何密钥类环境变量（如 LLM_API_KEY）
+        env_passthrough = [
+            "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+            "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP",
+            "APPDATA", "LOCALAPPDATA", "PYTHONPATH",
+        ]
+        env = {k: os.environ[k] for k in env_passthrough if os.environ.get(k)}
+        env.setdefault("PATH", str(Path(sys.executable).parent))
+        # 项目根加入 PYTHONPATH：生成代码可 from app.services.excel_reader import read_excel
+        pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(BASE_DIR) if not pp else str(BASE_DIR) + os.pathsep + pp
+        env.update({
+            "INPUT_PATH": str(input_paths[0]),
+            "OUTPUT_PATH": str(output_path),
+            "OUTPUT_DIR": str(output_path.parent),
+            "REQUIRE_OUTPUT": "1" if require_output else "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONIOENCODING": "utf-8",
+        })
+        for i, p in enumerate(input_paths, 1):
+            env[f"FILE_{i}_PATH"] = str(p)
+
+        timeout = get_config().server.exec_timeout_sec
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(RUNNER_PATH), str(job_dir)],
+                cwd=str(job_dir),
+                env=env,
+                timeout=timeout,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            log.warning("代码执行超时(%ss) job=%s", timeout, job_id)
+            fallback["traceback"] = f"执行超时（超过 {timeout} 秒被强制终止），请调整处理逻辑或减少数据量"
+            return fallback
+
+        result_file = job_dir / "result.json"
+        if result_file.exists():
+            try:
+                result = json.loads(result_file.read_text(encoding="utf-8"))
+                if result.get("ok") and require_output and not _scan_outputs(output_path.parent):
+                    result["ok"] = False
+                    result["traceback"] = "代码执行完毕但未生成输出文件"
+                return result
+            except (json.JSONDecodeError, OSError):
+                pass  # 结果文件损坏 → 落入下面的 stderr 兜底
+
+        fallback["traceback"] = ((proc.stderr or proc.stdout or "")[-TRACEBACK_LIMIT:]) or "执行器未返回结果"
+        return fallback
+    except Exception:  # noqa: BLE001 - 任何意外都转为结构化失败
+        import traceback as tb
+
+        log.exception("执行环节异常 job=%s", job_id)
+        fallback["traceback"] = tb.format_exc(limit=6)
+        return fallback
+
+
+def query_excel_data(code: str, input_paths: list[Path], user_id: int) -> dict:
+    """聊天数据问答：在沙箱执行 LLM 生成的只读统计代码，返回打印结果（永不抛异常）。
+
+    与处理管线同一套防线：AST 安全检查 + 受限 runner + 超时强杀 + 结构化错误；
+    区别是不要求生成输出文件（代码只读数据并 print 结果）。
+    成功 {ok:True, stdout}；失败 {ok:False, error}。
+    """
+    if not input_paths:
+        return {"ok": False, "error": "当前会话还没有可查询的文件，请先上传"}
+    try:
+        violations = ast_security_check(code)
+        if violations:
+            return {"ok": False, "error": "查询代码包含不被允许的操作：" + "；".join(violations[:5])}
+        # 数据问答无输出文件，用独立临时目录承载 job（用完即删，不产生垃圾堆积）
+        out_dir = BASE_DIR / "data" / "users" / str(user_id) / "files" / ("q_" + uuid.uuid4().hex[:8])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            result = _run_code(code, input_paths, out_dir / "output.xlsx", require_output=False)
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+        if not result.get("ok"):
+            return {"ok": False,
+                    "error": (result.get("traceback") or result.get("stderr") or "执行失败")[:1500]}
+        return {"ok": True, "stdout": (result.get("stdout") or "").strip()[:4000] or "（代码没有输出内容）"}
+    except Exception:  # noqa: BLE001 - 最外层兜底：数据问答失败不打断聊天
+        import traceback as tb
+
+        log.exception("数据问答未预期异常：%s", tb.format_exc(limit=6))
+        return {"ok": False, "error": "数据查询出现内部错误，请重试"}
+
+
+def _persist_failure(conversation_id: int | None, error: dict) -> None:
+    """处理失败落库（role='error'）：失败只弹前端气泡会随刷新消失——客户以为处理
+    成功了、运维也查不到原因（10-29 计算失败就是零痕迹）。落库后刷新仍可见、
+    journalctl 与 messages 双处可查。detail 只取最后一行报错并脱敏路径，不给客户看整段堆栈。"""
+    if not conversation_id:
+        return
+    try:
+        text = f"⚠️ {error.get('message') or '处理失败，请重试'}"
+        detail = str(error.get("detail") or "").strip()
+        if detail:
+            line = next((x.strip() for x in reversed(detail.splitlines()) if x.strip()), "")
+            if "Traceback" in line:
+                line = ""  # 残留的堆栈头不给客户看
+            line = _scrub_paths(line)[:300]
+            if line and line not in text:
+                text += f"\n{line}"
+        execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                (conversation_id, text))
+    except Exception:  # noqa: BLE001 - 落库失败不能反噬主流程
+        log.exception("处理失败消息写入会话失败（忽略）")
+
+
+def process_excel_request(user_id: int, file_ids: list[int], instruction: str,
+                          conversation_id: int | None = None) -> dict:
+    """处理主入口。成功 {ok, outputs:[{file_id,name}], output_file_id, output_name,
+    summary, code, rounds}；失败 {ok:false, error:{code,message,detail?}}。
+    任何失败（含 NEED_CONFIRM、LLM 未开通）都会以 error 角色写进会话，保证可追溯。"""
+    try:
+        result = _process_impl(user_id, file_ids, instruction, conversation_id)
+    except LLMError as e:
+        log.warning("LLM 错误 uid=%s %s %s", user_id, e.code, e.message)
+        result = fail(e.code, e.message)
+    except Exception:  # noqa: BLE001 - 最外层兜底：绝不产生 500/崩溃
+        import traceback as tb
+
+        log.exception("处理管线未预期异常 uid=%s：%s", user_id, tb.format_exc(limit=8))
+        result = fail("INTERNAL_ERROR", "处理过程出现内部错误，请重试")
+    if not result.get("ok"):
+        _persist_failure(conversation_id, result.get("error") or {})
+    return result
+
+
+def _process_impl(user_id: int, file_ids: list[int], instruction: str,
+                  conversation_id: int | None) -> dict:
+    # 0) 开通门禁：管理员未开通 AI → 明确拒绝（与聊天门禁同口径）
+    llm_cfg = resolve_user_llm(user_id)
+    if llm_cfg is None:
+        return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
+
+    # 1) 前置校验（任一失败 → 结构化错误即止，服务不崩）
+    if not file_ids:
+        return fail("NO_FILE", "请先选择要处理的文件")
+    rows: list[dict] = []
+    input_paths: list[Path] = []
+    for fid in file_ids:
+        row = query_one("SELECT * FROM files WHERE id = ? AND user_id = ?", (fid, user_id))
+        if row is None:
+            return fail("FILE_NOT_FOUND", "文件不存在或无权访问")
+        input_path = BASE_DIR / row["stored_path"]
+        if not input_path.exists():
+            return fail("FILE_MISSING", f"文件「{row['original_name']}」已不存在，请重新上传")
+        bad = validate_xlsx(input_path)
+        if bad:
+            return fail("FILE_INVALID", f"文件「{row['original_name']}」：{bad}")
+        rows.append(dict(row))
+        input_paths.append(input_path)
+
+    # 文件编号权威对齐（r43 事故根因）：聊天侧映射按 id 升序（先上传=文件A=FILE_1），
+    # 前端恢复槽位曾按 id 降序传入 → 两侧 FILE_N 完全错位，AI 按聊天里确立的
+    # 「FILE_16=合利宝」执行而处理时 FILE_16 是另一个 POS 文件，结果全表错位、交集为 0。
+    # 一律在服务端按 id 升序重排，保证 FILE_N 与聊天/需求摘要口径一致。
+    paired = sorted(zip(rows, input_paths), key=lambda rp: rp[0]["id"])
+    rows = [p[0] for p in paired]
+    input_paths = [p[1] for p in paired]
+
+    if llm_cfg.mode == "api" and not llm_cfg.configured:
+        # 接口未配：普通客户给友好提示，管理员保留技术指引（只有管理员/站点级会走到这）
+        u = query_one("SELECT role FROM users WHERE id = ?", (user_id,))
+        if u is not None and (u["role"] or "") == "admin":
+            return fail("LLM_NOT_CONFIGURED",
+                        "尚未配置大模型接口，请在管理后台或 config.yaml 填写 API 地址 / 模型 / Key")
+        return fail("LLM_NOT_CONFIGURED", "AI 服务未接通，请联系管理员开通AI服务")
+
+    # 2) 逐文件结构解析
+    files_info: list[dict] = []
+    for row, input_path in zip(rows, input_paths):
+        try:
+            inspect = inspect_workbook(input_path)
+            files_info.append({"name": row["original_name"], "text": inspect_to_text(inspect)})
+        except Exception:  # noqa: BLE001 - 单文件损坏不中断，返回结构化错误
+            log.exception("解析文件结构失败 fid=%s", row["id"])
+            return fail("FILE_INVALID", f"文件「{row['original_name']}」无法解析，请重新上传")
+
+    # 会话历史（可选，会话归属已在路由层校验）。
+    # 只取 user/assistant：error 角色是给客户看的错误占位，拼进 prompt 只会污染语义
+    history: list[dict] = []
+    if conversation_id:
+        for m in query_all(
+                "SELECT role, content FROM messages "
+                "WHERE conv_id = ? AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT 6",
+                (conversation_id,)):
+            history.append({"role": m["role"], "content": m["content"]})
+        history.reverse()
+
+    # 2.5) 勘察轮：让 AI 先「看懂」表再动手——生成一段只读脚本亲眼核实
+    # （真实表头/列名/业务词对应列/全表关键字命中/输出口径），stdout 注入计算轮。
+    # 勘察是增强步骤：首次失败带反馈自动重试一次（此前一次拒绝就静默跳过，
+    # 计算轮缺勘察数据容易算错），仍失败只记日志、退化为按摘要直接计算，绝不让任务失败。
+    probe_text = ""
+    try:
+        probe_feedback = ""
+        for p_attempt in (1, 2):
+            preply = llm_chat(_build_probe_messages(instruction, files_info, history,
+                                                    probe_feedback),
+                              purpose="code", llm_cfg=llm_cfg, user_id=user_id)
+            pcode = extract_python_code(preply)
+            if not pcode:
+                log.warning("勘察轮未返回代码 uid=%s 第%s次 len=%d head=%s tail=%s",
+                            user_id, p_attempt, len(preply or ""),
+                            (preply or "").replace("\n", " ")[:200],
+                            (preply or "").replace("\n", " ")[-200:])
+                probe_feedback = ("上一次回复中没有 ```python 代码块。"
+                                  "请只输出一个完整的只读 python 勘察代码块，不要输出其他内容。")
+                continue
+            pviolations = ast_security_check(pcode)
+            if pviolations:
+                log.warning("勘察轮代码被安全检查拒绝 uid=%s 第%s次 %s",
+                            user_id, p_attempt, "；".join(pviolations[:5]))
+                probe_feedback = ("上一次勘察代码被安全检查拒绝："
+                                  + "；".join(pviolations[:5])
+                                  + "。禁止调用 globals()/locals()/vars()/getattr() 等，"
+                                    "需要全部文件路径时显式写出 [FILE_1_PATH, FILE_2_PATH, ...]。"
+                                    "请移除这些内容后重新输出完整的只读勘察代码。")
+                continue
+            p_dir = BASE_DIR / "data" / "users" / str(user_id) / "files" / uuid.uuid4().hex
+            p_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                pres = _run_code(pcode, input_paths, p_dir / "probe.xlsx",
+                                 require_output=False)
+            finally:
+                shutil.rmtree(p_dir, ignore_errors=True)  # 勘察产物不落地
+            if pres.get("ok"):
+                probe_text = (pres.get("stdout") or "").strip()[:PROBE_MAX_CHARS]
+                log.info("勘察轮完成 uid=%s stdout=%d字", user_id, len(probe_text))
+                questions = _probe_need_confirm(probe_text)
+                if questions:
+                    # 勘察发现无法自行裁定的歧义：把问题抛回客户，绝不带着疑问硬算
+                    log.info("勘察轮需客户确认（中止本次处理）uid=%s %s",
+                             user_id, questions[:200])
+                    return fail("NEED_CONFIRM",
+                                f"处理前 AI 需要先和你确认：{questions}"
+                                "。请在聊天中答复后再开始处理。")
+                break  # 勘察成功，进入计算轮
+            p_err = (pres.get("traceback") or pres.get("stderr") or "")[:TRACEBACK_LIMIT]
+            log.warning("勘察轮执行失败 uid=%s 第%s次 %s", user_id, p_attempt, p_err[:300])
+            probe_feedback = f"上一次勘察代码执行报错：\n{p_err}"
+        # 循环走完仍无 probe_text → 按原设计退化为按结构摘要直接计算（已记日志）
+    except Exception:  # noqa: BLE001 - 勘察异常绝不阻断任务
+        log.exception("勘察轮异常（已忽略，按摘要直接计算）uid=%s", user_id)
+        probe_text = ""
+
+    # 3) 重试循环
+    retry_feedback = ""
+    last_failure = fail("PROCESS_FAILED", "处理失败，请重试")
+    rounds = 0
+    for round_no in range(1, MAX_ROUNDS + 1):
+        rounds = round_no
+        reply = llm_chat(_build_messages(instruction, files_info, history,
+                                         retry_feedback, probe_text),
+                         purpose="code", llm_cfg=llm_cfg, user_id=user_id)
+        code = extract_python_code(reply)
+        if not code:
+            log.warning("计算轮未返回代码 uid=%s round=%s len=%d head=%s tail=%s",
+                        user_id, round_no, len(reply or ""),
+                        (reply or "").replace("\n", " ")[:200],
+                        (reply or "").replace("\n", " ")[-200:])
+            last_failure = fail("NO_CODE", f"第{round_no}轮：大模型未返回有效代码，请重试")
+            retry_feedback = "上一次回复中没有 ```python 代码块。请只输出一个完整的 python 代码块，不要输出其他任何内容。"
+            continue
+
+        violations = ast_security_check(code)
+        if violations:
+            log.warning("计算轮代码被安全检查拒绝 uid=%s round=%s %s",
+                        user_id, round_no, "；".join(violations[:5]))
+            last_failure = fail("CODE_REJECTED",
+                                f"生成的代码包含不被允许的操作：{'；'.join(violations[:5])}")
+            retry_feedback = "上一次代码被安全检查拒绝：" + "；".join(violations[:5]) + "。请移除这些内容后重新输出完整代码。"
+            continue
+
+        # 执行 + 产物校验（与校验轮修复共用同一执行路径，行为一处维护）
+        ok_run, result, produced, err_code, err_msg, run_fb = _execute_and_validate(
+            code, input_paths, user_id)
+        if not ok_run:
+            log.warning("计算轮执行/产出失败 uid=%s round=%s code=%s %s",
+                        user_id, round_no, err_code,
+                        (result.get("traceback") or result.get("stderr") or err_msg)
+                        .replace("\n", " ")[:300])
+            if round_no < MAX_ROUNDS:
+                last_failure = fail(err_code, f"第{round_no}轮{err_msg}，正在自动重试")
+            else:
+                last_failure = fail(
+                    err_code,
+                    f"处理失败（已自动重试{MAX_ROUNDS - 1}次），请调整需求后重试",
+                    detail=(result.get("traceback") or result.get("stderr") or "")[:TRACEBACK_LIMIT])
+            retry_feedback = run_fb
+            continue
+
+        # 3.5) 校验轮（r45）：至多 2 次校验 + 1 次修复——修完必二校；
+        # 判不通过但没给修复代码 → 带疑点反馈重新生成再算，不把可疑结果硬交付；
+        # 两轮后仍有疑点 → 照常交付并把疑点写进摘要让客户核对。任何异常绝不把
+        # 已成功的处理倒退为失败（校验是增强不是门禁）。
+        try:
+            v_note = ""
+            v_done_fix = False
+            for v_attempt in (1, 2):
+                v_facts = _output_facts(produced)
+                vreply = llm_chat(
+                    _build_verify_messages(instruction, files_info, code,
+                                           result.get("stdout") or "", v_facts,
+                                           history),
+                    purpose="verify", llm_cfg=llm_cfg, user_id=user_id)
+                v_bad, v_reason, v_code = _parse_verify_reply(vreply)
+                if not v_bad:
+                    log.info("校验轮通过 uid=%s attempt=%s round=%s 产物=%d",
+                             user_id, v_attempt, rounds, len(produced))
+                    v_note = ""
+                    break
+                log.warning("校验轮不通过 uid=%s attempt=%s 已修过=%s %s",
+                            user_id, v_attempt, v_done_fix, v_reason[:300])
+                if v_done_fix:
+                    # 修复后的二校仍不过 → 按疑点标注交付
+                    v_note = v_reason
+                    break
+                v_done_fix = True
+
+                v_code_to_run = v_code
+                if not v_code_to_run:
+                    # 拿不准就再试一次：带疑点反馈重新生成完整代码（对应人工
+                    # 排查时「感觉不对就带着问题回头重算」，而不是硬交付）
+                    try:
+                        v_msgs = _build_messages(instruction, files_info, history,
+                                                 probe_text=probe_text)
+                        v_msgs[-1]["content"] += (
+                            "\n\n【质检发现的问题（必须解决后再输出代码）】\n"
+                            + v_reason[:TRACEBACK_LIMIT])
+                        v_gen = llm_chat(v_msgs, purpose="code", llm_cfg=llm_cfg,
+                                         user_id=user_id)
+                        v_code_to_run = extract_python_code(v_gen)
+                    except Exception:  # noqa: BLE001 - 生成失败降级为标注交付
+                        log.exception("校验轮带反馈重算生成异常 uid=%s", user_id)
+                        v_code_to_run = None
+                if not v_code_to_run:
+                    v_note = v_reason
+                    break
+                v_viol = ast_security_check(v_code_to_run)
+                if v_viol:
+                    log.warning("校验轮修复代码被安全检查拒绝 uid=%s %s",
+                                user_id, "；".join(v_viol[:5]))
+                    v_note = v_reason
+                    break
+
+                v_ok, vres, v_produced, v_ec, v_em, _v_fb = _execute_and_validate(
+                    v_code_to_run, input_paths, user_id)
+                if not v_ok:
+                    log.warning("校验轮修复执行失败 uid=%s %s %s", user_id, v_ec, v_em)
+                    v_note = v_reason
+                    break
+                produced, result, code = v_produced, vres, v_code_to_run
+                log.warning("校验轮已自动重算成功 uid=%s attempt=%s 产物=%s 摘要=%s",
+                            user_id, v_attempt, [p.name for p in v_produced],
+                            (vres.get("stdout") or "").replace("\n", " ")[:200])
+                # 修复成功 → 循环自然进入第 2 次（二校）
+            if v_note:
+                # 仍有疑点：原结果照常交付，疑点附在 print 摘要后（会进 ✅ 消息）
+                result = dict(result)
+                result["stdout"] = (result.get("stdout") or "") + \
+                    f"\n⚠️ AI 复核疑点（未能自动修正，请核对）：{v_note[:400]}"
+        except Exception:  # noqa: BLE001 - 校验轮是增强，异常照常交付原结果
+            log.exception("校验轮异常（照常交付原结果）uid=%s", user_id)
+
+        # 4) 对账轮（r46）：确定性定量对账——用只读脚本核数字，不看计算代码
+        # （防「LLM 自己查自己」的同错盲区）。对账不过 → 带差异重算一次 → 复核；
+        # 仍不过 → 标红「数据存疑」交付。对账脚本跑不出结论（file/mock 模式固定文案、
+        # 截断）带反馈重试一次后放行。任何异常绝不把已成功的处理倒退为失败（对账是
+        # 增强不是门禁）。r47b：循环给 3 次机会——第 3 次专为「差异重算发生在第 2 次
+        # 时的复核」保底，保证重算后的结果必被复核（否则重算落在末次会静默交付）。
+        try:
+            recon_note = ""
+            recon_feedback = ""
+            recon_done_fix = False
+            recon_passed = False
+            r_reason = ""
+            for r_attempt in (1, 2, 3):
+                # 生成对账脚本（结论/执行反馈带生成重试，最多 2 次生成机会）
+                r_code = None
+                r_fb = recon_feedback
+                for _g in (1, 2):
+                    try:
+                        r_reply = llm_chat(
+                            _build_recon_messages(
+                                instruction, files_info,
+                                result.get("stdout") or "", _output_facts(produced),
+                                history, r_fb),
+                            purpose="code", llm_cfg=llm_cfg, user_id=user_id)
+                        r_code = extract_python_code(r_reply)
+                    except Exception:  # noqa: BLE001 - 生成失败走重试/放行
+                        log.exception("对账脚本生成异常 uid=%s", user_id)
+                        r_code = None
+                    if not r_code:
+                        r_fb = ("上一次回复没有 ```python 代码块。"
+                                "请只输出一个完整的只读对账脚本，不要输出其他内容。")
+                        continue
+                    r_viol = ast_security_check(r_code)
+                    if r_viol:
+                        log.warning("对账脚本被安全检查拒绝 uid=%s %s",
+                                    user_id, "；".join(r_viol[:5]))
+                        r_fb = "对账脚本被安全检查拒绝：" + "；".join(r_viol[:3]) + "。请移除后重新输出。"
+                        r_code = None
+                        continue
+                    break
+                if not r_code:
+                    log.warning("对账脚本生成失败 uid=%s（放弃对账，照常交付）", user_id)
+                    break
+
+                # 执行对账脚本（只读核对，require_output=False，产物即弃）
+                r_dir = BASE_DIR / "data" / "users" / str(user_id) / "files" / uuid.uuid4().hex
+                r_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    rres = _run_code(r_code, input_paths, r_dir / "output.xlsx",
+                                     require_output=False)
+                finally:
+                    shutil.rmtree(r_dir, ignore_errors=True)
+                if not rres.get("ok"):
+                    recon_feedback = ("上一次对账脚本执行报错：\n"
+                                      + (rres.get("traceback") or rres.get("stderr") or "")[:TRACEBACK_LIMIT])
+                    log.warning("对账脚本执行失败 uid=%s attempt=%s %s",
+                                user_id, r_attempt,
+                                recon_feedback.replace("\n", " ")[-300:])
+                    continue
+                r_status, r_reason = _parse_recon_reply(rres.get("stdout") or "")
+                if r_status == "pass":
+                    last_line = (rres.get("stdout") or "").strip().splitlines()[-1][:200]
+                    log.info("对账轮通过 uid=%s attempt=%s %s", user_id, r_attempt, last_line)
+                    recon_note = ""
+                    recon_passed = True
+                    break
+                if r_status == "fail":
+                    log.warning("对账轮不通过 uid=%s attempt=%s 已修过=%s %s",
+                                user_id, r_attempt, recon_done_fix, r_reason[:300])
+                    if recon_done_fix:
+                        recon_note = r_reason  # 二对账仍不过 → 标红交付
+                        break
+                    recon_done_fix = True
+                    # 带差异重算一次（对账结论驱动重新计算，不给旧代码避免照抄）
+                    try:
+                        rc_msgs = _build_messages(instruction, files_info, history,
+                                                  probe_text=probe_text)
+                        rc_msgs[-1]["content"] += (
+                            "\n\n【对账发现的数字差异（必须修正后重新输出代码）】\n"
+                            + r_reason[:TRACEBACK_LIMIT]
+                            + "\n\n注意：重算代码必须按规范 print 处理摘要——开头写明"
+                              "已生成的《文件名》，随后给出『源数据 N 条 → 各步过滤/命中 "
+                              "→ 结果 M 条』的数字链条（数字来自计算变量），否则客户"
+                              "无法核对结果。")
+                        rc_reply = llm_chat(rc_msgs, purpose="code",
+                                            llm_cfg=llm_cfg, user_id=user_id)
+                        rc_code = extract_python_code(rc_reply)
+                    except Exception:  # noqa: BLE001 - 生成失败降级为标红交付
+                        log.exception("对账轮差异重算生成异常 uid=%s", user_id)
+                        rc_code = None
+                    if not rc_code:
+                        recon_note = r_reason
+                        break
+                    rc_viol = ast_security_check(rc_code)
+                    if rc_viol:
+                        log.warning("对账轮重算代码被安全检查拒绝 uid=%s %s",
+                                    user_id, "；".join(rc_viol[:5]))
+                        recon_note = r_reason
+                        break
+                    rc_ok, rc_res, rc_produced, rc_ec, rc_em, _rc_fb = \
+                        _execute_and_validate(rc_code, input_paths, user_id)
+                    if not rc_ok:
+                        log.warning("对账轮差异重算执行失败 uid=%s %s %s",
+                                    user_id, rc_ec, rc_em)
+                        recon_note = r_reason
+                        break
+                    produced, result, code = rc_produced, rc_res, rc_code
+                    log.warning("对账轮已带差异重算成功 uid=%s 产物=%s 摘要=%s",
+                                user_id, [p.name for p in rc_produced],
+                                (rc_res.get("stdout") or "").replace("\n", " ")[:200])
+                    # 循环进入下一次（复核/二对账）
+                    continue
+                # no_conclusion：结论行缺失 → 带反馈重试生成执行
+                recon_feedback = ("上一次对账脚本没有输出结论行：print 最后一行必须以"
+                                  "【对账通过】或【对账不通过】开头。"
+                                  "请修正后重新输出完整只读脚本。")
+            # r47b 保底：发现过真实差异且已重算、但直到循环结束都没等来一次
+            # 【对账通过】（末次生成失败/无结论/执行失败等）→ 不能静默当通过交付，
+            # 标红说明「重算后未完成复核」。从未发现差异的放行不受影响（误杀豁免）。
+            if recon_done_fix and not recon_passed and not recon_note:
+                recon_note = (r_reason or "上游结果曾被判定存在数字差异") + \
+                    "；差异重算后未能完成复核"
+            if recon_note:
+                # 对账仍对不上：结果照常交付但明确标红，客户看到后务必核对
+                result = dict(result)
+                result["stdout"] = (result.get("stdout") or "") + \
+                    f"\n⚠️ 数据对账未通过（请勿直接使用，务必核对）：{recon_note[:400]}"
+        except Exception:  # noqa: BLE001 - 对账是增强，异常照常交付原结果
+            log.exception("对账轮异常（照常交付原结果）uid=%s", user_id)
+
+        return _finalize_success(
+            user_id=user_id, rows=rows, instruction=instruction, code=code,
+            result=result, produced=produced,
+            conversation_id=conversation_id, rounds=rounds,
+        )
+
+    # 全部轮次走完仍失败：单点收口日志（任何失败码都能在 journalctl 里查到）
+    _err = last_failure.get("error", {})
+    log.warning("处理失败 uid=%s code=%s rounds=%s msg=%s",
+                user_id, _err.get("code"), rounds, _err.get("message"))
+    return last_failure
+
+
+def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code: str,
+                      result: dict, produced: list[Path],
+                      conversation_id: int | None, rounds: int) -> dict:
+    """成功落地：批量写文件记录、使用日志、会话摘要。非关键步骤失败仅记日志。"""
+    stem = rows[0]["original_name"].rsplit(".", 1)[0]
+    ts = datetime.now().strftime("%H%M%S")
+    used_names = {r["original_name"] for r in rows}  # 结果名避免与输入重名
+    outputs: list[dict] = []
+
+    for i, p in enumerate(produced, 1):
+        # 生成可读结果名；模型自定义文件名则保留原名
+        if p.name.startswith("output"):
+            ext = p.suffix or ".xlsx"
+            name = f"{stem}_处理_{ts}{ext}" if len(produced) == 1 else f"{stem}_处理_{ts}_{i}{ext}"
+        else:
+            name = p.name
+        base, n = name, 2
+        while name in used_names:
+            name = f"{Path(base).stem}_{n}{Path(base).suffix}"
+            n += 1
+        used_names.add(name)
+
+        rel_path = p.relative_to(BASE_DIR).as_posix()
+        try:
+            size = p.stat().st_size
+            new_file_id = execute(
+                "INSERT INTO files (user_id, kind, original_name, stored_path, size, parent_id, status, meta_json, conv_id) "
+                "VALUES (?, 'output', ?, ?, ?, ?, 'ok', ?, ?)",
+                (user_id, name, rel_path, size, rows[0]["id"],
+                 json.dumps({"rounds": rounds, "instruction": instruction[:500],
+                             "index": i, "total": len(produced)}, ensure_ascii=False),
+                 conversation_id),
+            )
+        except Exception:  # noqa: BLE001 - 落库失败不吞掉结果文件（兜底）
+            log.exception("输出文件记录失败 name=%s", name)
+            if not outputs:  # 一个都没记上 → 结构化失败
+                return fail("INTERNAL_ERROR", "结果已生成但记录失败，请重试或联系管理员")
+            continue  # 部分成功 → 保留已记录的，继续兜底
+        outputs.append({"file_id": new_file_id, "name": name})
+
+    if not outputs:
+        return fail("INTERNAL_ERROR", "结果已生成但记录失败，请重试或联系管理员")
+
+    # 摘要：优先取从「已生成」行起的整段（模型可能多行打印，只取末行会把
+    # 文件名和合计数全丢掉，客户只看到一条残缺片段）；无「已生成」则退回最后一行
+    stdout_text = (result.get("stdout") or "").strip()
+    _lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+    _start = next((i for i, ln in enumerate(_lines) if "已生成" in ln), None)
+    if _start is not None:
+        summary = "\n".join(_lines[_start:])[:1000]
+    else:
+        summary = next(iter(reversed(_lines)), "处理完成，结果文件已生成")
+    summary = _scrub_paths(summary)  # 物理路径 → 「我的文件」表述（客户看不到服务器磁盘）
+
+    try:
+        from ..usage import log_usage
+
+        log_usage(user_id, "process", {
+            "input_file_ids": [r["id"] for r in rows],
+            "output_file_ids": [o["file_id"] for o in outputs],
+            "input_file_id": rows[0]["id"], "output_file_id": outputs[0]["file_id"],
+            "rounds": rounds, "instruction": instruction[:200],
+        })
+    except Exception:  # noqa: BLE001
+        log.exception("usage 日志失败（不影响结果）")
+
+    if conversation_id:
+        try:
+            text = f"✅ {summary}"
+            if len(outputs) > 1:
+                text += f"（已生成 {len(outputs)} 个结果文件）"
+            execute("INSERT INTO messages (conv_id, role, content, file_id) VALUES (?, 'assistant', ?, ?)",
+                    (conversation_id, text, outputs[0]["file_id"]))
+        except Exception:  # noqa: BLE001
+            log.exception("会话摘要写入失败（不影响结果）")
+
+    return {
+        "ok": True,
+        "outputs": outputs,
+        "output_file_id": outputs[0]["file_id"],   # 兼容旧契约
+        "output_name": outputs[0]["name"],
+        "summary": summary,
+        # 生成的代码不再返回给前端（客户不该看到代码；作业目录内 code.py 仅内部排查用）
+        "rounds": rounds,
+    }
+
+
+def cleanup_stale_jobs(max_age_hours: int = 24) -> None:
+    """启动时清理超期作业目录（失败只记日志）。"""
+    try:
+        if not JOBS_DIR.exists():
+            return
+        now = time.time()
+        for d in JOBS_DIR.iterdir():
+            if d.is_dir() and now - d.stat().st_mtime > max_age_hours * 3600:
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        log.warning("清理作业目录失败（忽略）")

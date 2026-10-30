@@ -1,0 +1,15 @@
+# 不进镜像的内容：客户数据、密钥、日志、本地环境
+data/
+logs/
+.venv/
+__pycache__/
+*.pyc
+config.yaml
+sample.xlsx
+docs/
+deploy/
+.git/
+.gitignore
+docker-compose.yml
+Dockerfile
+.dockerignore

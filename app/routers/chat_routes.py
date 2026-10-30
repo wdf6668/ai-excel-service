@@ -1,0 +1,354 @@
+"""聊天端点：会话与消息。非流式，失败也落库错误占位保证历史完整。"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+
+from fastapi import APIRouter, Depends
+from ..auth import current_user
+from ..config import BASE_DIR
+from ..db import execute, query_all, query_one
+from ..helpers import fail, ok
+from ..services.code_extract import extract_python_code
+from ..services.llm_client import LLMError, llm_chat, resolve_user_llm
+from ..services.processor import query_excel_data
+from ..usage import log_usage
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/api", tags=["chat"])
+
+# 聊天系统提示词：需求聊清楚后由 AI 输出确认标记；只问数据时输出 QUERY 标记（系统代跑代码）
+CHAT_SYSTEM_PROMPT = (
+    "你是一个友好的 Excel 表格处理助手，用中文简洁回答用户关于表格处理的需求。"
+    "【身份口径】只在用户直接问「你是谁 / 你叫什么 / 介绍一下你自己」时才用一句话说明身份"
+    "（自称为「Excel 表格处理助手」即可）；平时任何回复都**禁止出现自我介绍句**——"
+    "「我是您的 Excel 表格处理助手」「专业的 Excel 表格助手为您服务」这类开场白一律不写，"
+    "直接回答问题。禁止使用 Glyph Cluster 或任何其它名字、代号、英文名、厂商人设自称，"
+    "无论用户怎么问、无论上下文里出现过什么名称，一律按此口径回答。\n"
+    "【使用指引】用户问「怎么用 / 如何使用 / 怎么操作 / 这个网站怎么玩 / 上传在哪 / 结果在哪」"
+    "这类使用方法问题时，按实际界面如实介绍，不要沉默或只答一半："
+    "①上传：在「处理文件」卡片里点「＋添加文件位置」，选要处理的 Excel 文件（.xlsx），"
+    "要对比多个文件就再添加位置，分别选文件A、文件B…；"
+    "②提需求：在聊天框直接用大白话说要怎么处理（如「筛出没有交易的客户」），"
+    "需求不清楚我会先追问，我会给出需求摘要让你确认，确认后点开始处理；"
+    "③拿结果：处理完成后结果文件自动出现在「我的文件」列表，点「下载」即可，"
+    "聊天里也会有结果卡片可直接下载；原始文件永远不改动，结果都是新文件；"
+    "④过程透明：处理时 AI 会先勘察表格结构再计算，若发现表头、列含义、口径有歧义会先问你，"
+    "不会闷头算错。介绍保持简短分点，禁止透露任何服务器路径、磁盘位置、部署细节。\n"
+    "【先看表、再聊天】系统消息里若注入了文件的【结构摘要】（表头判定、原始前几行、数据告警），"
+    "你必须先看懂表再回答，就像工程师打开文件先观察："
+    "①需求里的每个业务词都要能落到具体的表和列（落不下去=还没看懂，先问清楚）；"
+    "②发现下列情况不要自行拍板，先追问客户（一次最多 2 个最要紧的问题）："
+    "表头存疑/无表头/首行是合并大标题、多个列都可能匹配、口径有歧义（时间范围、去重规则、"
+    "含税与否等）、数据告警提示结构异常（有效列宽不齐/多段拼接/重复表头行）；"
+    "③发现格式问题要主动告知你的处理打算（如「第1行是合并标题，我会按第2行真表头处理」），"
+    "等客户认可后再输出确认标记；客户已经说清楚的事不要反复追问。\n"
+    "涉及具体数字计算时，提醒用户需要提交文件处理才能得到准确结果，不要自己心算数字。\n"
+    "【需求确认】当你认为用户的需求已经足够明确（要做什么处理、对什么数据、按什么口径/规则、"
+    "产出什么结果）时，在本次回复的最后另起一行输出如下确认标记块：\n"
+    "[[CONFIRM]]\n"
+    "一句话需求摘要（概括处理动作、对象与产出）\n"
+    "[[/CONFIRM]]\n"
+    "只要还有关键口径没说清（计算规则、时间范围、字段含义等），不要输出该标记，"
+    "先用简短的问题追问澄清，一次最多问 2 个最要紧的问题。\n"
+    "【数据问答 vs 生成文件】只要用户要「算出/统计出/汇总出结果」并拿到成果"
+    "（如算赚了多少钱、各账户合计、分类汇总），一律走上面的 CONFIRM 确认流程生成结果文件——"
+    "处理完成后要明确告诉用户结果文件已生成及文件名；禁止用 QUERY 只在聊天里口头回答这类计算需求。"
+    "QUERY 只在用户明确表示「只是随口问一下、不用生成文件」（快问快答的单点查询）时才用，"
+    "在回复中输出查询标记块，由系统代为计算后把结果补在你的回答后面：\n"
+    "[[QUERY]]\n"
+    "```python\n"
+    "读取环境变量 FILE_1_PATH、FILE_2_PATH… 指定的 Excel 文件、用 print 输出答案的完整代码\n"
+    "```\n"
+    "[[/QUERY]]\n"
+    "代码要求：只读不写、不生成任何文件、所有数字结论都用 print 输出；"
+    "读取统一用 from app.services.excel_reader import read_excel，df = read_excel(FILE_1_PATH)"
+    "（禁止直接 pd.read_excel：自动猜类型会让手机号/编号变科学计数、合并单元格读成空值）；"
+    "文本保真列算数值前用 pd.to_numeric(..., errors='coerce') 并报告无法转换的行数；"
+    "查询代码禁止 import os/sys/pathlib 等文件系统与操作系统模块（系统会拦截），"
+    "读取路径一律用 FILE_1_PATH、FILE_2_PATH 等现成变量；"
+    "输出面向普通用户的简洁中文结论，禁止 print 整个表格、df.info()、repr 等技术性内容；"
+    "标记块之外的文字照常回答。"
+    "如果是要生成或加工文件（产出新表格），不要用 QUERY，走上面的 CONFIRM 确认流程。"
+)
+
+_CONFIRM_RE = re.compile(r"\[\[CONFIRM\]\](.*?)\[\[/CONFIRM\]\]", re.S)
+_QUERY_RE = re.compile(r"\[\[QUERY\]\](.*?)\[\[/QUERY\]\]", re.S)
+_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 文件A..Z=FILE_1_PATH..FILE_26_PATH，与前端最多 26 个上传位置一致
+
+
+def _extract_confirm(reply: str) -> tuple[str, str | None]:
+    """拆出确认摘要与干净回复。标记缺失/摘要为空都安全回落（不报错、不中断）。"""
+    m = _CONFIRM_RE.search(reply)
+    if not m:
+        return reply.strip(), None
+    summary = (m.group(1) or "").strip()
+    clean = (reply[:m.start()] + reply[m.end():]).strip()
+    if not summary:
+        return clean or reply.strip(), None
+    return clean or "我已经明白你的需求了，请确认下面的需求摘要。", summary
+
+
+def _tidy_query_error(err: str) -> str:
+    """查询错误净化：整段 Traceback 只留最后一行报错（客户看得懂的那句），截 300 字。"""
+    s = str(err or "").strip() or "未知错误"
+    if "Traceback (most recent call last)" in s:
+        rows = [x.strip() for x in s.splitlines() if x.strip()]
+        s = rows[-1] if rows else "程序内部错误"
+    return s if len(s) <= 300 else s[:300] + "…"
+
+
+def _owned_conversation(conv_id: int, user_id: int):
+    return query_one("SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+                     (conv_id, user_id))
+
+
+def _brief_struct(inspect: dict) -> str:
+    """聊天用极简结构摘要：**每个 sheet 都必须露脸**（只给文本截断会让 AI 误判
+    「只有一个工作表」），每 sheet 2~4 行：表头判定、列名、样例、混型告警。"""
+    out: list[str] = []
+    for s in inspect.get("sheets", []):
+        hr = s.get("header_row", 0)
+        judge = (f"表头第{hr}行" if hr else "无表头(首行即数据)")
+        if s.get("header_ambiguous"):
+            judge += "，存疑"
+        headers = "、".join(str(h) for h in (s.get("headers") or [])[:30])
+        line = (f"· Sheet「{s['name']}」{s.get('rows', 0)}行×{s.get('cols', 0)}列；"
+                f"{judge}；列名：[{headers}]")
+        if s.get("error"):
+            line += f"；⚠{s['error']}"
+        out.append(line)
+        if s.get("type_summary"):
+            out.append("  " + str(s["type_summary"])[:300])
+        for i, row in enumerate((s.get("head_rows") or [])[:2], 1):
+            out.append(f"  样例{i}: {str(row)[:200]}")
+    if inspect.get("truncated"):
+        out.append("（结构超长已截断，可能还有未展示的工作表；拿不准时用 sheet= 参数重读确认）")
+    return "\n".join(out)
+
+
+def _conv_file_context(conv_id: int) -> tuple[str, list]:
+    """会话归属文件 → (注入聊天的映射说明+结构摘要, 数据问答可用路径列表)。
+
+    只注入文件名与环境变量映射（不暴露磁盘路径）；输入文件额外带上上传时缓存的
+    结构摘要（由 inspect 字典现场生成的极简版，保证全部工作表可见），让 AI 聊天时
+    就能「看见」表格——截断防提示词超长（合计≤12000字，按输入文件数均摊、单文件≤900字）。
+    编号上限=字母表 26 个（与前端上传位置一致）；超出的文件明确告知 AI 有遗漏，
+    不再静默跳过（曾写死 A..J 只有 10 个，客户传 16 个 AI 只“看见”10 个）。
+    已不存在的文件跳过，保证 FILE_i_PATH 编号与返回的路径列表严格一致。无文件返回 ("", [])。
+    """
+    rows = query_all(
+        "SELECT kind, original_name, stored_path, meta_json FROM files "
+        "WHERE conv_id = ? AND status = 'ok' ORDER BY id ASC LIMIT 30", (conv_id,))
+    lines: list[str] = []
+    paths: list = []
+    struct_budget = 12000  # 结构摘要总预算（字），按实际用量扣减
+    # 每文件均摊：预算按输入文件数平分（上限 900），文件再多也人人有份——
+    # 曾固定每文件 900×总 1.2 万，16 个大表只够前 14 个带摘要
+    input_total = max(1, sum(1 for r in rows if r["kind"] == "input"))
+    per_cap = min(900, max(300, struct_budget // input_total))
+    hit_cap = False
+    for r in rows:
+        p = BASE_DIR / r["stored_path"]
+        if not p.exists():
+            continue
+        idx = len(paths)
+        if idx >= len(_LETTERS):  # 文件A..Z，与前端 26 个上传位置一致
+            hit_cap = True
+            break
+        paths.append(p)
+        kind_text = "输入文件" if r["kind"] == "input" else "结果文件"
+        lines.append(f"文件{_LETTERS[idx]} = FILE_{idx + 1}_PATH（{kind_text}，原名：{r['original_name']}）")
+        if r["kind"] == "input" and struct_budget > 0:
+            try:
+                data = json.loads(r["meta_json"] or "{}") or {}
+            except ValueError:
+                data = {}
+            brief = ""
+            if isinstance(data.get("inspect"), dict) and data["inspect"].get("sheets"):
+                brief = _brief_struct(data["inspect"])
+            elif data.get("text"):
+                brief = str(data["text"])  # 老数据无 inspect：退回文本摘要
+            if brief:
+                take = brief[:min(per_cap, struct_budget)]
+                lines.append(f"【{r['original_name']} 结构摘要】\n" + take)
+                struct_budget -= len(take)
+    if hit_cap:
+        cnt = query_one(
+            "SELECT COUNT(*) AS n FROM files WHERE conv_id = ? AND status = 'ok'",
+            (conv_id,))["n"]
+        lines.append(f"（会话共有 {cnt} 个文件，超出 26 个编号上限，上方未全部列出；"
+                     "用户提到未列出的文件时，提醒其会话文件过多、请分批处理）")
+    if not lines:
+        return "", []
+    section = (
+        "\n当前会话已有文件（查询代码用对应环境变量读取；结构摘要是上传时机器体检的结果，"
+        "回答问题、判断需求可行性都要以它为准）：\n" + "\n".join(lines) +
+        "\n用户以「文件A、文件B…」称呼它们；只有一个文件时 FILE_1_PATH 就是该文件。"
+    )
+    return section, paths
+
+
+@router.get("/conversations")
+def list_conversations(user: dict = Depends(current_user)):
+    rows = query_all(
+        "SELECT id, title, created_at FROM conversations "
+        "WHERE user_id = ? AND closed = 0 ORDER BY id DESC LIMIT 50",
+        (user["id"],))
+    return ok({"conversations": [dict(r) for r in rows]})
+
+
+@router.post("/conversations")
+def create_conversation(user: dict = Depends(current_user), payload: dict | None = None):
+    title = str((payload or {}).get("title", "新会话")).strip()[:50] or "新会话"
+    conv_id = execute("INSERT INTO conversations (user_id, title) VALUES (?, ?)",
+                      (user["id"], title))
+    return ok({"id": conv_id, "title": title})
+
+
+@router.put("/conversations/{conv_id}")
+def rename_conversation(conv_id: int, payload: dict, user: dict = Depends(current_user)):
+    """重命名会话（标签双击改名 / 自动生成的会话名持久化）。"""
+    title = str(payload.get("title", "")).strip()[:50]
+    if not title:
+        return fail("VALIDATION_ERROR", "会话名称不能为空", status=422)
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    execute("UPDATE conversations SET title = ? WHERE id = ? AND user_id = ?",
+            (title, conv_id, user["id"]))
+    return ok({"id": conv_id, "title": title})
+
+
+@router.delete("/conversations/{conv_id}")
+def close_conversation(conv_id: int, user: dict = Depends(current_user)):
+    """手动关闭会话（软关闭：置 closed=1，刷新后不再恢复标签；
+    消息与文件保留，使用记录仍可追溯下载）。"""
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    execute("UPDATE conversations SET closed = 1 WHERE id = ? AND user_id = ?",
+            (conv_id, user["id"]))
+    return ok({"id": conv_id, "closed": 1})
+
+
+@router.get("/conversations/{conv_id}/messages")
+def list_messages(conv_id: int, user: dict = Depends(current_user)):
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    rows = query_all(
+        "SELECT id, role, content, file_id, created_at FROM messages "
+        "WHERE conv_id = ? ORDER BY id ASC", (conv_id,))
+    # r48：读取时把持久化的 [[CONFIRM]] 标记拆回 confirm 字段——
+    # 前端据此在刷新/切会话后恢复“确认开始处理”卡片（原摘要只在响应里，一刷就没）
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["content"], d["confirm"] = _extract_confirm(d["content"])
+        out.append(d)
+    return ok({"messages": out})
+
+
+@router.post("/conversations/{conv_id}/messages")
+def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)):
+    content = str(payload.get("content", "")).strip()
+    file_id = payload.get("file_id")
+    if not content:
+        return fail("VALIDATION_ERROR", "消息内容不能为空", status=422)
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+
+    # 落库用户消息
+    execute("INSERT INTO messages (conv_id, role, content, file_id) VALUES (?, 'user', ?, ?)",
+            (conv_id, content, int(file_id) if file_id else None))
+
+    # 开通门禁：管理员未给该账号开通 AI（none/统一API未配置/单独API缺key）→ 明确拒绝并落库
+    llm_cfg = resolve_user_llm(user["id"])
+    if llm_cfg is None:
+        msg = "⚠️ AI 服务未开通，请联系管理员开通AI服务。"
+        execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                (conv_id, msg))
+        log_usage(user["id"], "chat_error", {"code": "LLM_NOT_GRANTED"})
+        return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
+
+    # 调 LLM（附最近上下文 + 会话文件映射；无文件时提示词与旧版完全等价）。
+    # 只取 user/assistant：error 是错误占位角色，OpenAI 兼容接口收到它会直接 400
+    # （messages.N.role 非法，10-28 已发生过 2 次），必须过滤掉。
+    history_rows = query_all(
+        "SELECT role, content FROM messages "
+        "WHERE conv_id = ? AND role IN ('user', 'assistant') "
+        "ORDER BY id DESC LIMIT 8", (conv_id,))
+    history = [dict(r) for r in reversed(history_rows)][:-1]  # 去掉刚插入的本条
+    file_ctx, file_paths = _conv_file_context(conv_id)
+
+    base_messages = ([{"role": "system", "content": CHAT_SYSTEM_PROMPT + file_ctx}]
+                     + history + [{"role": "user", "content": content}])
+    try:
+        reply = llm_chat(
+            base_messages,
+            purpose="chat",
+            llm_cfg=llm_cfg,
+            user_id=user["id"],
+        )
+    except LLMError as e:
+        # 错误也落库，保证历史完整；接口未配（NOT_CONFIGURED）：普通客户友好提示，管理员统一技术指引
+        if e.code == "LLM_NOT_CONFIGURED":
+            e = LLMError(e.code, "AI 服务未接通，请联系管理员开通AI服务"
+                         if user.get("role") != "admin"
+                         else "尚未配置大模型接口，请在管理后台或 config.yaml 填写 API 地址 / 模型 / Key")
+        execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                (conv_id, f"⚠️ {e.message}"))
+        log_usage(user["id"], "chat_error", {"code": e.code})
+        return fail(e.code, e.message)
+
+    # 数据问答：提取 QUERY 块 → 沙箱执行 → 结果拼在回复后面。
+    # 任何失败只附错误文本，聊天主流程不中断（file/mock 模式 LLM 不产标记，天然不触发）
+    query_note = ""
+    q_blocks = _QUERY_RE.findall(reply)
+    reply = _QUERY_RE.sub("", reply)
+    if q_blocks:
+        if not file_paths:
+            query_note = "\n\n⚠️ 当前会话还没有文件，先上传文件才能查询数据。"
+        else:
+            code = extract_python_code(q_blocks[0])
+            if not code:
+                query_note = "\n\n⚠️ 未解析出可用的查询代码，请换个说法再问一次。"
+            else:
+                q = query_excel_data(code, file_paths, user["id"])
+                # 失败带原因自动重试一次（多为禁 import/敏感语句，让模型自己修正）
+                if not q.get("ok"):
+                    try:
+                        retry_reply = llm_chat(
+                            base_messages
+                            + [{"role": "assistant", "content": reply},
+                               {"role": "user", "content":
+                                "你上次输出的查询代码未通过安全检查或执行失败："
+                                + _tidy_query_error(q.get("error", ""))
+                                + "。请修正后重新输出完整查询代码（仍需只读、"
+                                  "禁止 import os/sys/pathlib 等系统模块、不整表打印）。"}],
+                            purpose="chat", llm_cfg=llm_cfg, user_id=user["id"],
+                        )
+                        retry_blocks = _QUERY_RE.findall(retry_reply)
+                        retry_code = extract_python_code(retry_blocks[0]) if retry_blocks else ""
+                        if retry_code:
+                            q2 = query_excel_data(retry_code, file_paths, user["id"])
+                            if q2.get("ok"):
+                                q = q2
+                    except Exception:  # noqa: BLE001 重试是加分项，失败沿用原错误，绝不 500
+                        log.warning("QUERY 自动重试失败（沿用原错误）", exc_info=True)
+                query_note = (("\n\n📊 查询结果：\n" + q["stdout"]) if q.get("ok")
+                              else ("\n\n⚠️ 数据查询未成功："
+                                    + _tidy_query_error(q.get("error", "未知错误"))))
+                log_usage(user["id"], "chat_query",
+                          {"conv_id": conv_id, "ok": bool(q.get("ok"))})
+
+    # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
+    # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
+    clean, confirm = _extract_confirm(reply.strip())
+    final_reply = (clean + query_note).strip()
+    # r48：确认摘要随消息落库（原只随响应返回，刷新/切会话即丢失——客户只剩
+    # 「请确认下面的需求摘要」一句话却找不到确认按钮）。读取时由 list_messages 拆回。
+    stored = final_reply + (f"\n[[CONFIRM]]\n{confirm}\n[[/CONFIRM]]" if confirm else "")
+    execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
+            (conv_id, stored))
+    log_usage(user["id"], "chat", {"conv_id": conv_id})
+    return ok({"reply": final_reply, "confirm": confirm})
