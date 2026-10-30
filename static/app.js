@@ -37,7 +37,8 @@ async function api(path, opts = {}) {
   try {
     resp = await fetch(path, init);
   } catch (e) {
-    toast("网络错误，请检查连接后重试", true);
+    // 主动中断（语音通话打断等传 signal 的场景）不是网络故障，不打扰用户
+    if (e && e.name !== "AbortError") toast("网络错误，请检查连接后重试", true);
     throw e;
   }
   let data = null;
@@ -411,22 +412,27 @@ function stripMarkers(s) {
 }
 
 /* 流式发消息（SSE）：成功返回 {reply, confirm}；期间每个增量回调 onDelta(delta)。
+   opts（可选）：{signal, mode} —— signal 供语音通话打断；mode=voice_call 走通话风格回复。
    回退与兜底（只能向好处发展）：
    - 后端还是旧版（404/405，请求未被处理）→ 自动回退旧非流式端点，结果结构一致；
    - 门禁/校验等权威错误（非200 JSON）→ 与旧路径一样抛错，不重复提交（消息可能已落库）；
    - 流断开且没拿到 final → 抛“回复不完整”错误，绝不静默吞掉。 */
-async function postChatStream(convId, content, onDelta) {
+async function postChatStream(convId, content, onDelta, opts) {
+  const signal = opts && opts.signal;
+  const body = { content };
+  if (opts && opts.mode) body.mode = opts.mode;
   const fallbackOld = () =>
-    api(`/api/conversations/${convId}/messages`, { method: "POST", body: { content } });
+    api(`/api/conversations/${convId}/messages`, { method: "POST", body, signal });
   let resp;
   try {
     resp = await fetch(`/api/conversations/${convId}/messages/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(body),
+      signal,
     });
   } catch (e) {
-    toast("网络错误，请检查连接后重试", true);
+    if (e && e.name !== "AbortError") toast("网络错误，请检查连接后重试", true);
     throw e;
   }
   if (resp.status === 404 || resp.status === 405) return fallbackOld();
@@ -1837,6 +1843,401 @@ async function onRecStopped(rec) {
   }
 }
 
+/* ---------- 语音通话（打电话）：持续聆听 → 停顿自动识别 → 流式回答 → 逐句朗读，随时可插话打断 ----------
+   纯增量：只新增 overlay 与循环逻辑，普通聊天/🎤 按钮路径一行未动。
+   回声防护：朗读期间插话阈值显著高于闲时说话阈值（回声被 echoCancellation 压低后到不了高阈值）。 */
+const call = {
+  on: false, state: "idle",
+  stream: null, actx: null, analyser: null, buf: null, tickTimer: 0,
+  rec: null, chunks: [], recFailed: false,
+  speaking: false, silentSince: 0, hiSince: 0,
+  turn: 0, ctrl: null, sttCtrl: null,
+  queue: [], pumping: false, stopPump: false, audio: null, resolvePlay: null,
+  full: "", cutIdx: 0, pending: "", confirm: null,
+};
+const CALL_TH_SPEAK = 0.035;    // 闲时说话音量阈值（RMS）
+const CALL_SILENCE_MS = 1300;   // 停顿多久算说完一轮
+const CALL_TH_INT = 0.16;       // AI 说话期间插话阈值（远高于回声）
+const CALL_INT_HOLD_MS = 250;   // 插话需持续时长
+
+function callSetState(s) {
+  call.state = s;
+  const orb = $("call-orb");
+  if (orb) orb.className = "call-orb" + (s === "idle" ? "" : " state-" + s);
+  const st = $("call-status");
+  if (st) {
+    st.textContent = ({
+      listening: "聆听中 — 直接说话，停一下我来回答",
+      transcribing: "识别中…",
+      thinking: "思考中…",
+      speaking: "正在回答 — 插话可打断",
+    })[s] || "";
+  }
+}
+
+function callLine(cls, text) {
+  const box = $("call-lines");
+  if (!box) return null;
+  const div = document.createElement("div");
+  div.className = "call-line " + cls;
+  div.textContent = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function callRms() {
+  const a = call.analyser;
+  if (!a || !call.buf) return 0;
+  a.getByteTimeDomainData(call.buf);
+  let sum = 0;
+  for (let i = 0; i < call.buf.length; i++) {
+    const v = (call.buf[i] - 128) / 128;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / call.buf.length);
+}
+
+function callTick() {
+  if (!call.on) return;
+  const rms = callRms();
+  const now = Date.now();
+  if (call.state === "listening") {
+    if (!call.speaking) {
+      if (rms > CALL_TH_SPEAK) { call.speaking = true; call.silentSince = 0; callSegStart(); }
+    } else if (rms > CALL_TH_SPEAK) {
+      call.silentSince = 0;
+    } else if (!call.silentSince) {
+      call.silentSince = now;
+    } else if (now - call.silentSince >= CALL_SILENCE_MS) {
+      call.speaking = false;
+      callSegStop();
+    }
+  } else if (call.state === "thinking" || call.state === "speaking" || call.state === "transcribing") {
+    if (rms > CALL_TH_INT) {
+      if (!call.hiSince) call.hiSince = now;
+      else if (now - call.hiSince >= CALL_INT_HOLD_MS) { call.hiSince = 0; callInterrupt(); }
+    } else call.hiSince = 0;
+  }
+}
+
+function callPickMime() {
+  const list = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+  for (const m of list) {
+    try { if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* 逐个尝试 */ }
+  }
+  return "";
+}
+
+function callSegStart() {
+  try {
+    call.chunks = [];
+    const mime = callPickMime();
+    const rec = new MediaRecorder(call.stream, mime ? { mimeType: mime } : undefined);
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) call.chunks.push(e.data); };
+    rec.onstop = () => { if (call.rec === rec) callSegDone(rec); };
+    rec.start();
+    call.rec = rec;
+  } catch (e) {
+    if (!call.recFailed) { call.recFailed = true; callLine("sys", "本浏览器无法录音，建议用 Chrome/Edge 打开"); }
+    callSetState("listening");
+  }
+}
+
+function callSegStop() {
+  if (call.rec && call.rec.state !== "inactive") {
+    try { call.rec.stop(); } catch (e) { if (call.on) callSetState("listening"); }
+  } else if (call.on) {
+    callSetState("listening");
+  }
+}
+
+async function callSegDone(rec) {
+  if (call.rec === rec) call.rec = null;
+  const blob = new Blob(call.chunks, { type: rec.mimeType || "audio/webm" });
+  call.chunks = [];
+  if (!call.on) return;
+  if (blob.size < 600) { callSetState("listening"); return; }  // 太短=环境噪声，忽略
+  const turn = ++call.turn;
+  callSetState("transcribing");
+  const fd = new FormData();
+  fd.append("file", blob, "rec." + (String(rec.mimeType).includes("mp4") ? "mp4" : "webm"));
+  call.sttCtrl = new AbortController();
+  let text = "";
+  try {
+    const data = await api("/api/voice/transcribe", { method: "POST", body: fd, signal: call.sttCtrl.signal });
+    text = String(data.text || "").trim();
+  } catch (e) {
+    call.sttCtrl = null;
+    if (e && e.name === "AbortError") return;  // 被打断，状态由打断逻辑负责
+    if (call.on && turn === call.turn) { callLine("sys", "识别失败，请再说一次"); callSetState("listening"); }
+    return;
+  }
+  call.sttCtrl = null;
+  if (!call.on || turn !== call.turn) return;
+  if (!text) { callLine("sys", "没听清，请再说一次"); callSetState("listening"); return; }
+  callAnswer(turn, text);
+}
+
+function callAnswer(turn, text) {
+  callLine("user", text);
+  callSetState("thinking");
+  call.full = ""; call.cutIdx = 0; call.pending = ""; call.confirm = null;
+  call.queue = []; call.stopPump = false;
+  $("call-confirm").classList.add("hidden");
+  const ac = new AbortController();
+  call.ctrl = ac;
+  postChatStream(state.convId, text, (d) => {
+    if (turn !== call.turn) return;
+    call.full += d;
+    callFeed();
+  }, { signal: ac.signal, mode: "voice_call" }).then((data) => {
+    if (turn !== call.turn) return;
+    call.ctrl = null;
+    const cut = stripMarkers(call.full);
+    if (cut.length > call.cutIdx) { call.pending += cut.slice(call.cutIdx); call.cutIdx = cut.length; }
+    if (call.pending.trim()) { call.queue.push(call.pending.trim()); call.pending = ""; callPump(); }
+    if (data.confirm) {
+      call.confirm = data.confirm;
+      $("call-confirm-text").textContent = "需求：" + data.confirm;
+      $("call-confirm").classList.remove("hidden");
+    }
+    autoTitleSession(text);
+    callMaybeDone();
+  }).catch((e) => {
+    if (turn !== call.turn) return;
+    call.ctrl = null;
+    if (e && e.name === "AbortError") return;  // 主动打断
+    if (call.on && turn === call.turn) {
+      callLine("sys", "⚠️ " + (e.message || "出错了") + "，请重试");
+      callSetState("listening");
+    }
+  });
+}
+
+/* 增量切句：攒到句末标点（。！？!?；;…换行）就送朗读队列，让第一句尽快出声 */
+function callFeed() {
+  const cut = stripMarkers(call.full);
+  if (cut.length <= call.cutIdx) return;
+  call.pending += cut.slice(call.cutIdx);
+  call.cutIdx = cut.length;
+  for (;;) {
+    const m = call.pending.match(/[\s\S]*?[。！？!?；;…\n]/);
+    if (m && m[0].length >= 3) {
+      call.queue.push(m[0].trim());
+      call.pending = call.pending.slice(m[0].length);
+      callPump();
+      if (!call.pending) break;
+      continue;
+    }
+    break;
+  }
+  if (call.pending.length > 90) {  // 无句界长段强制切，避免一直不念
+    call.queue.push(call.pending.slice(0, 60));
+    call.pending = call.pending.slice(60);
+    callPump();
+  }
+}
+
+async function callPump() {
+  if (call.pumping || !call.on) return;
+  call.pumping = true;
+  try {
+    while (call.on && !call.stopPump && call.queue.length) {
+      const sent = call.queue.shift();
+      if (!sent) continue;
+      callSetState("speaking");
+      const ok = await callSpeak(sent);
+      if (!ok) break;
+    }
+  } finally {
+    call.pumping = false;
+  }
+  callMaybeDone();
+}
+
+/* 逐句朗读：服务端 Edge TTS 优先，失败用浏览器内置语音，再失败跳过该句（绝不影响通话循环） */
+function callSpeak(text) {
+  return new Promise((resolve) => {
+    call.resolvePlay = resolve;
+    callDoSpeak(text).then((ok) => {
+      if (call.resolvePlay === resolve) { call.resolvePlay = null; resolve(ok); }
+    });
+  });
+}
+
+async function callDoSpeak(text) {
+  let url = null;
+  try {
+    const r = await fetch("/api/voice/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: text.slice(0, 2000) }),
+    });
+    if (r.ok) url = URL.createObjectURL(await r.blob());
+  } catch (e) { /* 服务端不可用 → 浏览器兜底 */ }
+  if (!call.on || call.stopPump) { if (url) URL.revokeObjectURL(url); return false; }
+  if (url) {
+    return await new Promise((resolve) => {
+      const a = new Audio(url);
+      call.audio = a;
+      const done = () => { if (call.audio === a) call.audio = null; URL.revokeObjectURL(url); resolve(true); };
+      a.onended = done;
+      a.onerror = done;
+      a.play().catch(done);
+    });
+  }
+  if (!window.speechSynthesis) return false;
+  return await new Promise((resolve) => {
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "zh-CN";
+      u.rate = 1.05;
+      u.onend = () => resolve(true);
+      u.onerror = () => resolve(false);
+      window.speechSynthesis.speak(u);
+    } catch (e) { resolve(false); }
+  });
+}
+
+function stopCallAudio() {
+  if (call.audio) { try { call.audio.pause(); } catch (e) {} call.audio = null; }
+  try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) { /* 兜底 */ }
+}
+
+function callMaybeDone() {
+  if (!call.on || call.stopPump) return;
+  if (call.ctrl || call.queue.length || call.pumping) return;
+  if (call.state === "thinking" || call.state === "speaking") callSetState("listening");
+}
+
+/* 协作式打断：通知服务端【立即】落库已生成的部分回复。
+   不能只靠断开连接触发——服务端可能阻塞在 LLM 读取，要等下一个 yield 点才感知
+   断开（延迟可达数十秒），打断后马上开下一轮会造成历史乱序。fire-and-forget。 */
+function callNotifyInterrupt(convId) {
+  if (!convId) return;
+  try {
+    fetch("/api/conversations/" + convId + "/messages/interrupt",
+      { method: "POST", keepalive: true }).catch(() => {});
+  } catch (e) { /* 兜底：通知失败不打断通话流程 */ }
+}
+
+/* 插话打断：作废在途回调（turn++）、通知服务端落库、停流、停播，立刻回到聆听 */
+function callInterrupt() {
+  if (!call.on) return;
+  if (call.state !== "thinking" && call.state !== "speaking" && call.state !== "transcribing") return;
+  call.turn++;
+  call.stopPump = true;
+  call.queue = [];
+  call.pending = "";
+  stopCallAudio();
+  if (call.resolvePlay) { const r = call.resolvePlay; call.resolvePlay = null; r(false); }
+  const hadStream = !!call.ctrl;
+  if (hadStream) callNotifyInterrupt(state.convId);  // 通知服务端立即同步落库，再断开
+  if (call.ctrl) { try { call.ctrl.abort(); } catch (e) {} call.ctrl = null; }
+  if (call.sttCtrl) { try { call.sttCtrl.abort(); } catch (e) {} call.sttCtrl = null; }
+  call.speaking = false;
+  call.silentSince = 0;
+  call.hiSince = 0;
+  callSetState("listening");
+}
+
+function callCleanupMedia() {
+  if (call.stream) { call.stream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} }); call.stream = null; }
+  if (call.actx) { try { call.actx.close(); } catch (e) {} call.actx = null; }
+  call.analyser = null;
+  call.buf = null;
+}
+
+async function startCall() {
+  if (call.on) return;
+  $("call-view").classList.remove("hidden");
+  $("call-lines").innerHTML = "";
+  $("call-confirm").classList.add("hidden");
+  $("call-orb").className = "call-orb";
+  $("call-status").textContent = "正在接通…";
+  try {
+    if (!state.convId) {
+      const created = await api("/api/conversations", { method: "POST", body: { title: "语音通话" } });
+      addSessionTab(created);
+      loadFiles();
+    }
+  } catch (e) {
+    $("call-view").classList.add("hidden");
+    toast(e.message || "无法创建会话", true);
+    return;
+  }
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("当前浏览器不支持录音");
+    call.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const AC = window.AudioContext || window.webkitAudioContext;
+    call.actx = new AC();
+    if (call.actx.state === "suspended") await call.actx.resume();
+    const src = call.actx.createMediaStreamSource(call.stream);
+    call.analyser = call.actx.createAnalyser();
+    call.analyser.fftSize = 1024;
+    src.connect(call.analyser);
+    call.buf = new Uint8Array(call.analyser.fftSize);
+  } catch (e) {
+    callCleanupMedia();
+    $("call-view").classList.add("hidden");
+    toast("无法开启麦克风：" + ((e && (e.message || e.name)) || "请检查权限"), true);
+    return;
+  }
+  call.on = true;
+  call.turn = 0;
+  call.speaking = false; call.silentSince = 0; call.hiSince = 0;
+  call.stopPump = false; call.queue = []; call.chunks = [];
+  callSetState("listening");
+  callLine("sys", "通话已接通 — 直接说话，停一下我来回答");
+  clearInterval(call.tickTimer);
+  call.tickTimer = setInterval(callTick, 60);
+}
+
+function endCall() {
+  clearInterval(call.tickTimer);
+  const wasOn = call.on;
+  call.on = false;
+  call.turn++;
+  call.stopPump = true;
+  call.queue = [];
+  stopCallAudio();
+  if (call.resolvePlay) { const r = call.resolvePlay; call.resolvePlay = null; r(false); }
+  if (call.ctrl) {
+    if (state.convId) callNotifyInterrupt(state.convId);  // 挂断时若还在生成，同样立即落库
+    try { call.ctrl.abort(); } catch (e) {}
+    call.ctrl = null;
+  }
+  if (call.sttCtrl) { try { call.sttCtrl.abort(); } catch (e) {} call.sttCtrl = null; }
+  if (call.rec && call.rec.state !== "inactive") { try { call.rec.stop(); } catch (e) {} }
+  call.rec = null;
+  call.chunks = [];
+  call.speaking = false;
+  callCleanupMedia();
+  $("call-view").classList.add("hidden");
+  if (wasOn && state.convId) openConversation(state.convId);  // 回聊天页刷新通话消息（确认卡随 lastMsg.confirm 自动恢复）
+}
+
+function initCall() {
+  const b = $("btn-call");
+  if (b) b.addEventListener("click", () => { startCall(); });
+  const h = $("btn-call-hang");
+  if (h) h.addEventListener("click", endCall);
+  const c = $("btn-call-confirm");
+  // 通话中确认需求 → 挂断回聊天页，确认卡由 openConversation 自动恢复，接着走原确认流程
+  if (c) c.addEventListener("click", endCall);
+  // 关页/切走时兜底：sendBeacon 不受卸载影响，通知服务端立即落库部分回复
+  window.addEventListener("pagehide", () => {
+    if (call.on && call.ctrl && state.convId) {
+      try {
+        navigator.sendBeacon("/api/conversations/" + state.convId + "/messages/interrupt");
+      } catch (e) { /* 兜底：发不出去还有服务端断开感知兜底 */ }
+    }
+  });
+}
+
 /* ---------- 启动 ---------- */
 async function boot() {
   // 品牌信息（失败用默认值兜底，不阻断启动）
@@ -1849,6 +2250,7 @@ async function boot() {
   await initAuth();
   initMobileMenu();
   initVoice();
+  initCall();
 
   document.querySelectorAll(".tab").forEach(t =>
     t.addEventListener("click", () => {

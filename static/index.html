@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>智能表格助手</title>
-<link rel="stylesheet" href="/static/style.css?v=20261030c">
+<link rel="stylesheet" href="/static/style.css?v=20261030d">
 </head>
 <body>
 
@@ -33,6 +33,7 @@
     <div class="topbar-right">
       <span class="user-name" id="user-name"></span>
       <button class="btn ghost" id="btn-voice" title="语音播报开关：开启后 AI 回复会朗读出来">🔇 语音关</button>
+      <button class="btn ghost" id="btn-call" title="语音通话：像打电话一样和 AI 实时说话">📞 打电话</button>
       <button class="btn ghost" id="btn-chpwd">修改密码</button>
       <button class="btn ghost" id="btn-logout">退出</button>
     </div>
@@ -114,6 +115,23 @@
 
 <!-- 手机端：文件栏抽屉的半透明遮罩（点它收起，仅 ≤640px 显示） -->
 <div id="menu-mask"></div>
+
+<!-- 语音通话（打电话）全屏界面：聆听 / 思考 / 播报 三态 -->
+<div id="call-view" class="hidden">
+  <div class="call-card">
+    <div class="call-head"><span id="call-status">正在接通…</span></div>
+    <div class="call-orb" id="call-orb"><span class="call-orb-icon">📞</span><span class="call-orb-ring"></span></div>
+    <div class="call-lines" id="call-lines"></div>
+    <div class="call-confirm hidden" id="call-confirm">
+      <div class="call-confirm-text" id="call-confirm-text"></div>
+      <button type="button" class="btn primary" id="btn-call-confirm">确认，开始处理</button>
+    </div>
+    <div class="call-actions">
+      <button type="button" class="btn call-hang" id="btn-call-hang">挂断</button>
+    </div>
+    <div class="call-tip muted">说话自动识别，AI 会直接回答；它说话时你插话可打断</div>
+  </div>
+</div>
 
 <div id="toast" class="toast hidden"></div>
 
@@ -205,6 +223,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=20261030d"></script>
+<script src="/static/app.js?v=20261030f"></script>
 </body>
 </html>

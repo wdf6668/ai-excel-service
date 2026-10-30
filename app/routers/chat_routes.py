@@ -1,9 +1,11 @@
 """聊天端点：会话与消息。非流式，失败也落库错误占位保证历史完整。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import threading
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -85,6 +87,18 @@ CHAT_SYSTEM_PROMPT = (
 _CONFIRM_RE = re.compile(r"\[\[CONFIRM\]\](.*?)\[\[/CONFIRM\]\]", re.S)
 _QUERY_RE = re.compile(r"\[\[QUERY\]\](.*?)\[\[/QUERY\]\]", re.S)
 _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 文件A..Z=FILE_1_PATH..FILE_26_PATH，与前端最多 26 个上传位置一致
+
+# 语音通话模式附加提示：mode=voice_call 时追加到系统提示词末尾（普通聊天不带，行为零变化）。
+# 口头表达极简 + 保持 CONFIRM 流程，让通话里的回复又短又快、能直接念出来。
+VOICE_CALL_PROMPT = (
+    "\n【语音通话模式】当前用户正在与你进行实时语音通话："
+    "①回复只用口语短句，尽量控制在 3 句以内、每句不超过 30 个字，先说结论；"
+    "②禁止 Markdown、列表、代码块、表情符号和任何排版标记（会被直接念出来）；"
+    "③数字用阿拉伯数字；"
+    "④需要用户确认需求时照常在回复末尾输出 CONFIRM 标记块（摘要仍写完整文件名），"
+    "标记块不会念给用户听，由界面按钮承接；"
+    "⑤其余全部规则（身份口径、先看表再答、QUERY 用法、建文件与记东西）照常遵守。"
+)
 
 
 def _extract_confirm(reply: str) -> tuple[str, str | None]:
@@ -367,6 +381,48 @@ def _sse(obj: dict) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
 
+# —— 协作式打断（语音通话插话 / 关页兜底） ——
+# 正在流式生成的会话 holder 注册表，key=conv_id。
+# 不能只靠客户端断开来触发 partial 落库：生成器阻塞在 LLM 读取时（reasoning 期间
+# 可长达数十秒无 delta）要到下一个 yield 点才感知断开，落库延迟 1~40 秒——
+# 用户打断后立刻开下一轮，partial 会晚于下一轮 user 消息插入，造成历史乱序。
+# 客户端打断时调用 /messages/interrupt，这里立即同步落库；done 标记用锁保证
+# 「生成器正常落库」与「打断落库」只有一方成功（幂等）。
+_stream_holders: dict[int, dict] = {}
+_holders_lock = threading.Lock()
+
+
+def _claim_done(holder: dict) -> bool:
+    """原子地把 holder 标记为已落库。返回 False = 已被另一方接管，调用方不得再写历史。"""
+    with _holders_lock:
+        if holder["done"]:
+            return False
+        holder["done"] = True
+        return True
+
+
+def _persist_partial(holder: dict, conv_id: int, user_id: int) -> bool:
+    """打断落库：把已生成的部分回复立即写入历史（幂等，只有第一个调用方能成功）。"""
+    if not _claim_done(holder):
+        return False
+    partial = (holder["reply"] or "").strip()
+    if not partial:
+        return False
+    clean, _ = _extract_confirm(partial)
+    clean = clean.strip()
+    if not clean:
+        return False
+    try:
+        execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
+                (conv_id, clean))
+        log_usage(user_id, "chat", {"conv_id": conv_id, "interrupted": 1})
+        log.info("流式被打断：部分回复已落库 conv=%s chars=%s", conv_id, len(clean))
+        return True
+    except Exception:  # noqa: BLE001 保底动作自身绝不能再抛
+        log.warning("打断部分回复落库失败 conv=%s", conv_id, exc_info=True)
+        return False
+
+
 @router.post("/conversations/{conv_id}/messages/stream")
 def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(current_user)):
     """流式聊天（打字机效果/语音回答专用）：SSE 逐字下发。
@@ -403,37 +459,58 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
         "ORDER BY id DESC LIMIT 8", (conv_id,))
     history = [dict(r) for r in reversed(history_rows)][:-1]
     file_ctx, file_paths = _conv_file_context(conv_id)
-    base_messages = ([{"role": "system", "content": CHAT_SYSTEM_PROMPT + file_ctx}]
+    # 语音通话模式：仅在显式 mode=voice_call 时追加口语化提示，普通请求零变化
+    mode = str((payload or {}).get("mode") or "")
+    system_text = CHAT_SYSTEM_PROMPT + file_ctx
+    if mode == "voice_call":
+        system_text += VOICE_CALL_PROMPT
+    base_messages = ([{"role": "system", "content": system_text}]
                      + history + [{"role": "user", "content": content}])
 
-    def gen():
+    # 打断保底状态：客户端中途断开（语音打断/关页）时把已生成的部分回复落库，
+    # 避免「用户消息在、AI 回复整段消失」的历史断档。done=True = 已有一方接管落库。
+    # 注册进模块级 registry，供 /messages/interrupt 协作式【立即】落库
+    #（GeneratorExit 要等下一个 yield 点才触发，延迟可达数十秒 → 历史乱序）。
+    holder = {"reply": "", "done": False}
+    with _holders_lock:
+        _stream_holders[conv_id] = holder
+
+    def gen_inner():
         # —— 1. LLM 流式生成（与 llm_chat 同一套错误码与限额） ——
         reply = ""
         try:
             for ev in llm_chat_stream(base_messages, purpose="chat",
                                       llm_cfg=llm_cfg, user_id=user["id"]):
                 if "delta" in ev:
+                    if holder["done"]:  # 已被打断方接管：立即停止生成
+                        break
                     reply += ev["delta"]
+                    holder["reply"] = reply  # 供打断时落库
                     yield _sse({"delta": ev["delta"]})
         except LLMError as e:
             if e.code == "LLM_NOT_CONFIGURED":
                 e = LLMError(e.code, "AI 服务未接通，请联系管理员开通AI服务"
                              if user.get("role") != "admin"
                              else "尚未配置大模型接口，请在管理后台或 config.yaml 填写 API 地址 / 模型 / Key")
-            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
-                    (conv_id, f"⚠️ {e.message}"))
-            log_usage(user["id"], "chat_error", {"code": e.code})
+            if _claim_done(holder):
+                execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                        (conv_id, f"⚠️ {e.message}"))
+                log_usage(user["id"], "chat_error", {"code": e.code})
             yield _sse({"error": {"code": e.code, "message": e.message}})
             yield _sse({"done": True})
             return
         except Exception:  # noqa: BLE001 保底：流中断也不能悄悄死掉
             log.error("流式聊天未捕获异常 conv=%s", conv_id, exc_info=True)
-            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
-                    (conv_id, "⚠️ 服务内部错误，请重试"))
-            log_usage(user["id"], "chat_error", {"code": "INTERNAL"})
+            if _claim_done(holder):
+                execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                        (conv_id, "⚠️ 服务内部错误，请重试"))
+                log_usage(user["id"], "chat_error", {"code": "INTERNAL"})
             yield _sse({"error": {"code": "INTERNAL", "message": "服务内部错误，请重试"}})
             yield _sse({"done": True})
             return
+
+        if holder["done"]:
+            return  # 生成期间被打断：部分回复已由打断方落库，跳过后处理与最终落库
 
         # —— 2. QUERY 数据问答：执行与重试逻辑与 post_message 逐字同构 ——
         try:
@@ -478,20 +555,55 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
             clean, confirm = _extract_confirm(reply.strip())
             final_reply = (clean + query_note).strip()
             stored = final_reply + (f"\n[[CONFIRM]]\n{confirm}\n[[/CONFIRM]]" if confirm else "")
-            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
-                    (conv_id, stored))
-            log_usage(user["id"], "chat", {"conv_id": conv_id})
+            # 先原子认领再落库：打断方若已接管（写入了 partial），这里绝不能再插一条
+            if _claim_done(holder):
+                execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
+                        (conv_id, stored))
+                log_usage(user["id"], "chat", {"conv_id": conv_id})
             yield _sse({"final": {"reply": final_reply, "confirm": confirm}})
             yield _sse({"done": True})
         except Exception:  # noqa: BLE001 保底：QUERY/落库阶段失败也要有痕迹
             log.error("流式聊天后处理异常 conv=%s", conv_id, exc_info=True)
-            execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
-                    (conv_id, "⚠️ 回复后处理失败，请重试"))
-            log_usage(user["id"], "chat_error", {"code": "POSTPROC"})
+            if _claim_done(holder):
+                execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'error', ?)",
+                        (conv_id, "⚠️ 回复后处理失败，请重试"))
+                log_usage(user["id"], "chat_error", {"code": "POSTPROC"})
             yield _sse({"error": {"code": "POSTPROC", "message": "回复处理失败，请重试"}})
             yield _sse({"done": True})
+
+    def gen():
+        # 外层负责两件事：客户端中途断开（语音打断/关页）时补落部分回复；
+        # 流结束（无论正常/异常）时把 holder 从注册表摘除。
+        # GeneratorExit 发生在 yield 点，except 内不可再 yield，落库后直接 re-raise。
+        try:
+            yield from gen_inner()
+        except (GeneratorExit, asyncio.CancelledError):
+            _persist_partial(holder, conv_id, user["id"])
+            raise
+        finally:
+            with _holders_lock:
+                if _stream_holders.get(conv_id) is holder:
+                    _stream_holders.pop(conv_id, None)
 
     return StreamingResponse(
         gen(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/conversations/{conv_id}/messages/interrupt")
+def interrupt_conversation_stream(conv_id: int, user: dict = Depends(current_user)):
+    """协作式打断：客户端中途打断（语音通话插话/关页）时【立即】同步落库部分回复。
+
+    不能只等客户端断开来触发——生成器阻塞在 LLM 读取时要到下一个 yield 点才
+    感知断开（延迟可达数十秒），打断后马上开下一轮会造成历史消息乱序。
+    幂等：流已正常落库/重复调用返回 stopped 但不重复写历史；流不存在时同样幂等成功。
+    """
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    with _holders_lock:
+        holder = _stream_holders.get(conv_id)
+    if holder is None:
+        return ok({"stopped": False, "saved": False})
+    saved = _persist_partial(holder, conv_id, user["id"])
+    return ok({"stopped": True, "saved": saved})
