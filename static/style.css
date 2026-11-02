@@ -510,14 +510,19 @@ textarea:focus {
   /* 顶栏：☰ 呼出文件菜单；顶栏压在抽屉之上保证 ☰ 始终可点；账号名小字+省略号收纳。
      sticky：滚走也留在视口顶，抽屉顶部让位高度（--topbar-h）始终对得上实际位置 */
   .topbar { position: sticky; top: 0; z-index: 85; padding: 8px 10px; }
-  #btn-menu { display: inline-flex; align-items: center; padding: 5px 10px; font-size: 16px; }
+  /* ☰ 与 logo 永不被压缩、层级压过右侧按钮组：窄屏空间不够时右侧组曾把 brand 压成
+     0 宽并排到最左（实测 360px 下 .topbar-right.left=10），用户名直接盖住 ☰ 点不了 */
+  #btn-menu { display: inline-flex; align-items: center; padding: 5px 10px; font-size: 16px;
+    flex: 0 0 auto; position: relative; z-index: 2; }
   .brand { gap: 8px; font-size: 15px; min-width: 0; }
-  .brand-logo { width: 28px; height: 28px; font-size: 13px; }
+  .brand-logo { width: 28px; height: 28px; font-size: 13px; flex: 0 0 auto; }
   /* 账号信息保留在顶栏：小字号 + 超长省略号，不挤爆其他按钮 */
-  .topbar-right { gap: 6px; flex-shrink: 0; }
+  /* 右侧组允许收缩+换行：空间不够时折成两行（顶栏变高由抽屉动态让位 --topbar-h 兜底），
+     而不是把左边 brand 压没、按钮之间互相盖住 */
+  .topbar-right { gap: 6px 6px; flex-shrink: 1; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
   .user-name { font-size: 12px; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #brand-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .topbar-right .btn { padding: 6px 10px; font-size: 13px; }
+  .topbar-right .btn { padding: 6px 10px; font-size: 13px; white-space: nowrap; }
 
   /* 导航条紧凑，会话标签横滑不换行撑爆 */
   .tabs { padding: 6px 8px 0; }
