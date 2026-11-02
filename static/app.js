@@ -210,6 +210,18 @@ function initChangePwd() {
 }
 
 /* ---------- 会话标签（顶部：会话 / ＋新会话 / 会话1 / 会话2 …，可关闭、可改名） ---------- */
+/* 手机端聊天区高度占位实测：顶栏(可能折两行)+横幅+导航条(会话标签换行会变高)+页脚。
+   写死像素在这些条变高时会把页脚顶出视口，故每次布局变化后重算。 */
+function syncViewOffset() {
+  const h = (sel) => {
+    const el = document.querySelector(sel);
+    return (el && !el.classList.contains("hidden")) ? el.offsetHeight : 0;
+  };
+  // 20 = main 上下 padding，18 = 原写死 156px 里除元素实测外的固定间隙（宁可略留白，不可把页脚顶出视口）
+  const offset = h(".topbar") + h("#llm-banner") + h(".tabs") + h(".footer") + 38;
+  document.body.style.setProperty("--view-offset", offset + "px");
+}
+
 function renderSessionTabs() {
   const box = $("session-tabs");
   if (!box) return;
@@ -235,6 +247,7 @@ function renderSessionTabs() {
     span.appendChild(close);
     box.appendChild(span);
   });
+  syncViewOffset();  // 标签行数变化（手机端换行）→ 重算聊天区顶部占位
 }
 
 /* 新建后端会话 → 追加标签并激活；有会话名用会话名，否则默认“会话N” */
@@ -1699,7 +1712,7 @@ function initMobileMenu() {
     document.body.classList.toggle("menu-open");
   };
   if (mask) mask.onclick = () => document.body.classList.remove("menu-open");
-  window.addEventListener("resize", syncTopbarH);
+  window.addEventListener("resize", () => { syncTopbarH(); syncViewOffset(); });
   syncTopbarH();
 }
 
