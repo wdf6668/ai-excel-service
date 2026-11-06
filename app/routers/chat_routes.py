@@ -16,6 +16,7 @@ from ..helpers import fail, ok
 from ..services.code_extract import extract_python_code
 from ..services.llm_client import LLMError, llm_chat, llm_chat_stream, resolve_user_llm
 from ..services.processor import query_excel_data
+from ..services.memory import add_entries, forget_entries, memory_block
 from ..usage import log_usage
 
 log = logging.getLogger(__name__)
@@ -114,11 +115,22 @@ CHAT_SYSTEM_PROMPT = (
     "处理）时，要如实说「还没生成」；客户问「我怎么没看到文件 / 文件在哪」时同样"
     "如实回答「还没生成，确认需求后点开始处理才会生成」，并推进确认。"
     "绝不允许先说「已存在」、客户一追问又改口「还没建」——这种自相矛盾绝对禁止，"
-    "一次回答就要把「方案是否已有、文件是否已生成」两件事区分清楚。"
+    "一次回答就要把「方案是否已有、文件是否已生成」两件事区分清楚。\n"
+    "【长期记忆】系统可能注入「该客户的长期记忆」（跨会话既定口径）：回答、需求摘要、"
+    "口径判断都要遵守它；客户本次需求明确改口的以本次为准。客户说「记住…/以后都…/"
+    "别忘了…」这类要长期记住的事，或你从对话中确认了会长期有效的口径（简称映射、"
+    "常用匹配列、客户偏好）时，在回复末尾输出记忆标记（系统会处理并从展示中剥掉，"
+    "每块最多 2 条、一行一条）：\n"
+    "[[MEMORIZE]]\n- 要记住的内容\n[[/MEMORIZE]]\n"
+    "客户说「忘掉…/取消记住…」时输出要删除记忆的原文：\n"
+    "[[FORGET]]\n- 要删除的记忆原文\n[[/FORGET]]\n"
+    "只记会长期有效的确定口径，禁止记忆一次性数字结果（金额/行数/排名）；拿不准就不记。"
 )
 
 _CONFIRM_RE = re.compile(r"\[\[CONFIRM\]\](.*?)\[\[/CONFIRM\]\]", re.S)
 _QUERY_RE = re.compile(r"\[\[QUERY\]\](.*?)\[\[/QUERY\]\]", re.S)
+_MEMORIZE_RE = re.compile(r"\[\[MEMORIZE\]\](.*?)\[\[/MEMORIZE\]\]", re.S)
+_FORGET_RE = re.compile(r"\[\[FORGET\]\](.*?)\[\[/FORGET\]\]", re.S)
 _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 文件A..Z=FILE_1_PATH..FILE_26_PATH，与前端最多 26 个上传位置一致
 
 # 语音通话模式附加提示：mode=voice_call 时追加到系统提示词末尾（普通聊天不带，行为零变化）。
@@ -130,7 +142,8 @@ VOICE_CALL_PROMPT = (
     "③数字用阿拉伯数字；"
     "④需要用户确认需求时照常在回复末尾输出 CONFIRM 标记块（摘要仍写完整文件名），"
     "标记块不会念给用户听，由界面按钮承接；"
-    "⑤其余全部规则（身份口径、先看表再答、QUERY 用法、建文件与记东西）照常遵守。"
+    "⑤记忆标记（[[MEMORIZE]]/[[FORGET]]）同样不会念给用户听；"
+    "⑥其余全部规则（身份口径、先看表再答、QUERY 用法、建文件与记东西）照常遵守。"
 )
 
 
@@ -153,6 +166,82 @@ def _tidy_query_error(err: str) -> str:
         rows = [x.strip() for x in s.splitlines() if x.strip()]
         s = rows[-1] if rows else "程序内部错误"
     return s if len(s) <= 300 else s[:300] + "…"
+
+
+def _apply_memory_markers(reply: str, user_id: int) -> str:
+    """解析并剥离记忆标记（[[MEMORIZE]] 增 / [[FORGET]] 删），落到 user_memories 表。
+    落库失败只记日志，标记照剥（绝不把标记块露给客户）；永不抛异常。"""
+    adds = _MEMORIZE_RE.findall(reply)
+    dels = _FORGET_RE.findall(reply)
+    if adds or dels:
+        try:
+            new_items = [ln.strip() for b in adds for ln in b.splitlines() if ln.strip()]
+            if new_items:
+                n = add_entries(user_id, new_items)
+                log.info("聊天记忆新增 uid=%s n=%s %s", user_id, n, new_items)
+            kws = [ln.strip() for b in dels for ln in b.splitlines() if ln.strip()]
+            if kws:
+                n = forget_entries(user_id, kws)
+                log.info("聊天记忆删除 uid=%s n=%s %s", user_id, n, kws)
+        except Exception:  # noqa: BLE001 - 记忆是增强，绝不影响回复
+            log.exception("记忆标记处理失败 uid=%s", user_id)
+    return _MEMORIZE_RE.sub("", _FORGET_RE.sub("", reply)).strip()
+
+
+# 深思自检：CONFIRM 确认卡发出前的第二双眼睛——逐字核对摘要引用的文件/列是否真实存在。
+_DEEP_THINK_SYSTEM = (
+    "你是需求确认摘要的深思自检器（执行前的第二双眼睛）。客户马上要点「开始处理」，"
+    "你要确认这条摘要真能照做——摘要里引用的文件与列必须真实存在。\n"
+    "你会收到：会话文件清单与各文件的结构摘要、该客户的长期记忆、待自检的需求确认摘要。\n"
+    "逐字核对摘要中的每个《文件名》和每个【列名】：\n"
+    "1.《文件名》要在文件清单里存在（不存在 = 客户预期落空）；\n"
+    "2. 摘要写「筛选X列/按X列合计/取X列」时，X 必须真实出现在对应文件的结构摘要列名中；"
+    "文件里没有该列却照常出卡 = 事故（例如名单只有【客户名称】，摘要却要按【所属代理商"
+    "名称】筛选）；\n"
+    "3. 长期记忆里的口径映射（如简称=全名）视为有效依据，不算列缺失；「按【客户名称】"
+    "到《某文件》查【某列】」这类跨文件取数路径写法，只要目标列真实存在即合法。\n"
+    "判定协议（只输出一个标记块，禁止其他文字）：\n"
+    "- 摘要可照常执行 → [[OK]]\n"
+    "- 摘要引用了不存在的文件/列、但客户意图明确能修正 → [[FIX]] 换行 修正后的完整摘要"
+    "（只允许：把不存在的列改成结构摘要有真实依据的列，或改成跨文件取数路径写法；"
+    "严禁改变客户意图、严禁编造文件或列）\n"
+    "- 缺的信息必须客户拍板、无法自行修正 → [[ASK]] 换行 一句话问题（最多 1 个）\n"
+    "拿不准（结构摘要缺失/截断/模棱两可）一律 [[OK]]——宁可放行也不误杀正常确认。"
+)
+
+
+def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
+                        llm_cfg, user_id: int) -> tuple[str | None, str]:
+    """CONFIRM 前深思自检。返回 (修正后的确认摘要 | None, 追加给客户的追问 | "")。
+    confirm=None 表示必须先问客户（追问文本由第 2 个返回值给出）。
+    任何异常/无法解析 → 原样返回 (原摘要, "")——自检是增强，绝不阻断确认流程。"""
+    try:
+        reply = llm_chat(
+            [{"role": "system", "content": _DEEP_THINK_SYSTEM},
+             {"role": "user", "content":
+              (file_ctx or "（本会话暂无文件结构摘要，按拿不准处理）")
+              + memory_text
+              + "\n【待自检的需求确认摘要】\n" + confirm}],
+            purpose="chat", llm_cfg=llm_cfg, user_id=user_id)
+    except Exception:  # noqa: BLE001
+        log.exception("深思自检异常（沿用原确认摘要）uid=%s", user_id)
+        return confirm, ""
+    text = (reply or "").strip()
+    m = re.search(r"\[\[ASK\]\](.*)$", text, re.S)
+    if m:
+        q = " ".join(m.group(1).split())[:300]
+        if q:
+            log.info("深思自检转问客户 uid=%s %s", user_id, q)
+            return None, q
+        return confirm, ""
+    m = re.search(r"\[\[FIX\]\](.*)$", text, re.S)
+    if m:
+        fixed = m.group(1).strip()
+        if fixed and "[[" not in fixed:
+            log.info("深思自检修正摘要 uid=%s\n原: %s\n新: %s",
+                     user_id, confirm[:200], fixed[:200])
+            return fixed[:800], ""
+    return confirm, ""
 
 
 def _owned_conversation(conv_id: int, user_id: int):
@@ -335,8 +424,10 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
         "ORDER BY id DESC LIMIT 8", (conv_id,))
     history = [dict(r) for r in reversed(history_rows)][:-1]  # 去掉刚插入的本条
     file_ctx, file_paths = _conv_file_context(conv_id)
+    mem_text = memory_block(user["id"])  # 长期记忆（空=不注入，零变化；永不抛异常）
 
-    base_messages = ([{"role": "system", "content": CHAT_SYSTEM_PROMPT + file_ctx}]
+    base_messages = ([{"role": "system",
+                       "content": CHAT_SYSTEM_PROMPT + file_ctx + mem_text}]
                      + history + [{"role": "user", "content": content}])
     try:
         reply = llm_chat(
@@ -361,9 +452,18 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     reply, query_note = _execute_query(reply, base_messages, file_paths,
                                        llm_cfg, user["id"], conv_id)
 
+    # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
+    reply = _apply_memory_markers(reply, user["id"])
+
     # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
     clean, confirm = _extract_confirm(reply.strip())
+    # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）
+    if confirm:
+        confirm, deep_ask = _deep_think_confirm(confirm, file_ctx, mem_text,
+                                                llm_cfg, user["id"])
+        if deep_ask:
+            clean = (clean + "\n\n" + deep_ask).strip()
     final_reply = (clean + query_note).strip()
     # r48：确认摘要随消息落库（原只随响应返回，刷新/切会话即丢失——客户只剩
     # 「请确认下面的需求摘要」一句话却找不到确认按钮）。读取时由 list_messages 拆回。
@@ -522,9 +622,10 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
         "ORDER BY id DESC LIMIT 8", (conv_id,))
     history = [dict(r) for r in reversed(history_rows)][:-1]
     file_ctx, file_paths = _conv_file_context(conv_id)
+    mem_text = memory_block(user["id"])  # 长期记忆（空=不注入，零变化；永不抛异常）
     # 语音通话模式：仅在显式 mode=voice_call 时追加口语化提示，普通请求零变化
     mode = str((payload or {}).get("mode") or "")
-    system_text = CHAT_SYSTEM_PROMPT + file_ctx
+    system_text = CHAT_SYSTEM_PROMPT + file_ctx + mem_text
     if mode == "voice_call":
         system_text += VOICE_CALL_PROMPT
     base_messages = ([{"role": "system", "content": system_text}]
@@ -580,7 +681,16 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
             reply, query_note = _execute_query(reply, base_messages, file_paths,
                                                llm_cfg, user["id"], conv_id)
 
+            # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
+            reply = _apply_memory_markers(reply, user["id"])
+
             clean, confirm = _extract_confirm(reply.strip())
+            # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）
+            if confirm:
+                confirm, deep_ask = _deep_think_confirm(confirm, file_ctx, mem_text,
+                                                        llm_cfg, user["id"])
+                if deep_ask:
+                    clean = (clean + "\n\n" + deep_ask).strip()
             final_reply = (clean + query_note).strip()
             stored = final_reply + (f"\n[[CONFIRM]]\n{confirm}\n[[/CONFIRM]]" if confirm else "")
             # 先原子认领再落库：打断方若已接管（写入了 partial），这里绝不能再插一条

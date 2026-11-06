@@ -11,7 +11,7 @@ from .config import BASE_DIR
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "app.db"
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -79,6 +79,16 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_logs(user_id);
+
+-- v8：客户级长期记忆（跨会话沉淀口径/偏好/术语映射，聊天与处理提示词都注入）
+CREATE TABLE IF NOT EXISTS user_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    content TEXT NOT NULL,               -- 一条记忆（一行一个确定口径）
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_mem_user ON user_memories(user_id);
 """
 
 

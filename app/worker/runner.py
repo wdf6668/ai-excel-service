@@ -148,6 +148,9 @@ def main() -> None:
         # 多输入文件：FILE_1_PATH, FILE_2_PATH ...
         file_paths = {k: v for k, v in os.environ.items()
                       if k.startswith("FILE_") and k.endswith("_PATH")}
+        # 已生成的结果文件：RESULT_1_PATH, RESULT_2_PATH ...（对账轮核对结果内容用）
+        result_paths = {k: v for k, v in os.environ.items()
+                        if k.startswith("RESULT_") and k.endswith("_PATH")}
 
         globals_dict: dict = {
             "__name__": "__main__",
@@ -157,6 +160,7 @@ def main() -> None:
             "OUTPUT_PATH": output_path,
             "OUTPUT_DIR": output_dir,
             **file_paths,
+            **result_paths,
         }
 
         _apply_rlimits()

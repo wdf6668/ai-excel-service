@@ -1,0 +1,166 @@
+"""客户级长期记忆（Agent 化记忆）：跨会话沉淀客户的口径/偏好/术语映射。
+
+设计原则：
+- 只存「下次还会用到的确定口径」（如：捷付通=河南捷付通商贸有限公司简称、
+  该客户匹配列用【客户名称】），禁止存一次性数字结果（金额/行数）；
+- 注入聊天与处理提示词（聊天 system、勘察/计算/对账轮 user prompt），
+  让 AI 跨会话前后一致——相当于给每个客户建一份项目 memory；
+- 客户可显式指挥：聊天里说「记住…」/「忘掉…」→ 模型输出 [[MEMORIZE]]/[[FORGET]]
+  标记，由 chat_routes 解析后调用本模块增删；
+- 处理成功后自动沉淀：LLM 从「需求+成功摘要」提炼最多 2 条持久口径（后台线程，
+  不阻塞交付）；
+- 全程 best-effort：任何失败只记日志，绝不影响聊天/处理主流程（记忆是增强）。
+"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+
+from ..db import execute, query_all
+
+log = logging.getLogger(__name__)
+
+MAX_ENTRIES = 30        # 每客户记忆条数上限（超了丢最旧）
+MAX_TOTAL_CHARS = 6000  # 记忆注入 prompt 的总字数上限（防超长）
+
+
+def _norm(s: str) -> str:
+    """记忆条目规范化：去多余空白、去列表符号前缀。"""
+    return re.sub(r"\s+", " ", str(s or "")).strip().lstrip("-·• ").strip()
+
+
+def load_entries(user_id: int) -> list[str]:
+    """读取该客户的全部记忆条目（按写入时间升序）；任何失败返回空列表。"""
+    try:
+        rows = query_all(
+            "SELECT content FROM user_memories WHERE user_id = ? ORDER BY id ASC",
+            (user_id,))
+        out: list[str] = []
+        total = 0
+        for r in rows:
+            item = _norm(r["content"])
+            if not item:
+                continue
+            if total + len(item) > MAX_TOTAL_CHARS:  # 超长时后面的丢掉（保最旧的先用）
+                break
+            out.append(item)
+            total += len(item)
+        return out
+    except Exception:  # noqa: BLE001 - 记忆是增强，读失败不阻断
+        log.exception("记忆读取失败 uid=%s", user_id)
+        return []
+
+
+def _core(s: str) -> str:
+    """去重比较用的规范化核心：只留中英文与数字，再去掉系词/连接字
+    （「A=B」「A是B的简称」→ 同一核心串，视为同一条；仅用于比较，存的原文不动）。"""
+    t = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", s)
+    return re.sub(r"[是指为称即作叫算等于]", "", t)
+
+
+def _rewrite(user_id: int, entries: list[str]) -> None:
+    """整表重写该客户的记忆（小表、并发可忽略）。超上限丢最旧。"""
+    entries = [e for e in map(_norm, entries) if e]
+    # 去重：核心串相同/互相包含视为同一条（保留先出现的）
+    dedup: list[str] = []
+    cores: list[str] = []
+    for e in entries:
+        c = _core(e)
+        if not c or any(c in x or x in c for x in cores):
+            continue
+        dedup.append(e)
+        cores.append(c)
+    while len(dedup) > MAX_ENTRIES:
+        dedup.pop(0)
+    execute("DELETE FROM user_memories WHERE user_id = ?", (user_id,))
+    for e in dedup:
+        execute("INSERT INTO user_memories (user_id, content) VALUES (?, ?)",
+                (user_id, e))
+
+
+def add_entries(user_id: int, items: list[str]) -> int:
+    """追加记忆条目（自动去重、封顶）。返回净新增条数；失败返回 0。"""
+    try:
+        before = load_entries(user_id)
+        merged = before + [_norm(i) for i in items]
+        _rewrite(user_id, merged)
+        after = load_entries(user_id)
+        return max(len(after) - len(before), 0)
+    except Exception:  # noqa: BLE001
+        log.exception("记忆写入失败 uid=%s items=%s", user_id, items)
+        return 0
+
+
+def forget_entries(user_id: int, keywords: list[str]) -> int:
+    """删除包含任一关键词的记忆条目（客户说「忘掉…」）。返回删除条数。"""
+    try:
+        before = load_entries(user_id)
+        kws = [_norm(k) for k in keywords if _norm(k)]
+        after = [e for e in before if not any(k in e for k in kws)]
+        if len(after) == len(before):
+            return 0
+        _rewrite(user_id, after)
+        return len(before) - len(after)
+    except Exception:  # noqa: BLE001
+        log.exception("记忆删除失败 uid=%s kws=%s", user_id, keywords)
+        return 0
+
+
+def memory_block(user_id: int) -> str:
+    """生成注入提示词的记忆段（空记忆返回 ""，保证旧行为零变化）。永不抛异常。"""
+    try:
+        entries = load_entries(user_id)
+    except Exception:  # noqa: BLE001 - load_entries 已兜底，这里再保险
+        return ""
+    if not entries:
+        return ""
+    body = "\n".join(f"- {e}" for e in entries)
+    return ("\n【该客户的长期记忆（跨会话生效的既定口径，回答与生成代码都要遵守；"
+            "客户本次需求明确改口的，以本次为准）】\n" + body + "\n")
+
+
+# —— 自动沉淀：处理成功后，从「需求+成功摘要」提炼跨会话仍有用的确定口径 ——
+_EXTRACT_SYSTEM = (
+    "你是客户的长期记忆整理员。从「本次处理需求」与「处理成功摘要」中提取"
+    "**跨会话仍然有用的确定口径**，每条一行、一行一条，最多 2 条。\n"
+    "值得记的：术语/简称映射（例：捷付通=河南捷付通商贸有限公司的简称）、"
+    "该客户常用的匹配列/统计口径、客户明确表达的偏好（结果文件保留原格式等）。\n"
+    "禁止记的：一次性数字结果（金额/行数/排名）、只在本次有效的临时信息、"
+    "服务器路径、猜测或未被本次执行证实的东西。\n"
+    "每条必须是自足的一句话（10~60字），不带列表符号以外的装饰。"
+    "没有值得记的就只输出一行：无"
+)
+
+
+def extract_async(user_id: int, instruction: str, summary: str) -> None:
+    """处理成功后在后台线程沉淀记忆（不阻塞交付；任何失败只记日志）。"""
+
+    def _worker() -> None:
+        try:
+            from .llm_client import llm_chat, resolve_user_llm
+
+            llm_cfg = resolve_user_llm(user_id)
+            if llm_cfg is None:
+                return
+            existing = load_entries(user_id)
+            user = ("【本次处理需求】\n" + (instruction or "")[:1500] +
+                    "\n\n【处理成功摘要】\n" + (summary or "")[:800])
+            if existing:
+                user += ("\n\n【已有记忆（禁止重复记录）】\n" +
+                         "\n".join(f"- {e}" for e in existing[:30]))
+            user += "\n\n请输出要新增的记忆（最多 2 条，每条一行以 - 开头），没有则输出「无」。"
+            reply = llm_chat(
+                [{"role": "system", "content": _EXTRACT_SYSTEM},
+                 {"role": "user", "content": user}],
+                purpose="chat", llm_cfg=llm_cfg, user_id=user_id)
+            items = [ln.strip() for ln in (reply or "").splitlines()
+                     if ln.strip().startswith(("-", "·", "•"))]
+            items = [_norm(i) for i in items if _norm(i) and _norm(i) != "无"][:2]
+            if items:
+                added = add_entries(user_id, items)
+                log.info("记忆自动沉淀 uid=%s 新增=%s %s", user_id, added, items)
+        except Exception:  # noqa: BLE001 - 沉淀是增强，失败不影响任何流程
+            log.exception("记忆自动沉淀失败 uid=%s", user_id)
+
+    threading.Thread(target=_worker, daemon=True).start()
