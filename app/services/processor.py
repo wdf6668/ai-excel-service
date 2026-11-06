@@ -739,11 +739,20 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
 
     # 1) 前置校验（任一失败 → 结构化错误即止，服务不崩）
-    if not file_ids and conversation_id:
-        # r49：槽位为空但需求点名了会话已有文件的完整原名（《乱记》.xlsx / 《乱记》）
-        # → 自动挂为处理目标（追加/修改记录场景）。仅空槽位触发：常规流程槽位里有
-        # 上传文件，行为完全不变；匹配是精确子串，绝不模糊猜测。
-        file_ids = _auto_attach_targets(conversation_id, instruction)
+    if conversation_id:
+        if file_ids:
+            # 槽位非空但需求点名了会话内未入槽的文件（conv47 事故：目标文件就在会话里、
+            # AI 也确认了，处理却因槽位没带上它被勘察轮打回，客户反复点「开始处理」死循环）
+            # → 精确补挂（与 r49 同口径：完整原名/书名号全名，绝不模糊），只追加不替换
+            extra = [i for i in _auto_attach_targets(conversation_id, instruction)
+                     if i not in file_ids]
+            if extra:
+                log.info("r49b 槽位非空补挂点名文件 conv=%s extra=%s", conversation_id, extra)
+                file_ids = file_ids + extra
+        else:
+            # r49：槽位为空但需求点名了会话已有文件的完整原名（《乱记》.xlsx / 《乱记》）
+            # → 自动挂为处理目标（追加/修改记录场景）。匹配是精确子串，绝不模糊猜测。
+            file_ids = _auto_attach_targets(conversation_id, instruction)
     create_mode = not file_ids  # r49：仍无文件 = 无中生有新建模式（SYSTEM_PROMPT 4b）
     rows: list[dict] = []
     input_paths: list[Path] = []
