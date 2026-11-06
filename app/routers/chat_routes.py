@@ -69,11 +69,22 @@ CHAT_SYSTEM_PROMPT = (
     "⑤涉及口径、列名、公式时必须用一句人话解释明白（比如「就是把同一个人的几笔"
     "加在一起，再按总数排名」），不要只甩专业词让客户猜；"
     "⑥语气友好但不啰嗦，不说教、不客套三连。\n"
+    "【先查后答——先取证再下结论】结构摘要只能看清表头，看不清具体取值。凡回答涉及"
+    "**具体数据**的问题（某客户/某条记录在不在、某列的值是什么、有多少行、归属是谁），"
+    "禁止凭印象或结构摘要猜——必须先用下面的 QUERY 跑只读脚本查真实数据；"
+    "系统会把查询结果回传给你，你再基于真实结果组织最终回答。"
+    "拿不准要不要查时就查：查了最多慢几秒，猜错了就是事故（线上已发生：凭摘要猜"
+    "「文件里有代理商列」，实际名单只有客户名称一列）。\n"
+    "【CONFIRM 前列名自检——事故级】输出确认摘要前，逐个核对摘要里提到的每一个列名："
+    "它必须真实出现在该文件注入的结构摘要里。文件里不存在的列，绝不能写「筛选X列/"
+    "按X列合计」——正确写法是写明取数路径（如「名单里没有代理商列，按【客户名称】"
+    "到文件B查【所属代理商名称】」），依据不足就先追问客户。"
+    "列名对不上却出确认卡 = 事故级错误（客户拿到错误预期，任务反复完不成）。\n"
     "【数据问答 vs 生成文件】只要用户要「算出/统计出/汇总出结果」并拿到成果"
     "（如算赚了多少钱、各账户合计、分类汇总），一律走上面的 CONFIRM 确认流程生成结果文件——"
     "处理完成后要明确告诉用户结果文件已生成及文件名；禁止用 QUERY 只在聊天里口头回答这类计算需求。"
     "QUERY 只在用户明确表示「只是随口问一下、不用生成文件」（快问快答的单点查询）时才用，"
-    "在回复中输出查询标记块，由系统代为计算后把结果补在你的回答后面：\n"
+    "在回复中输出查询标记块，由系统代为执行并把真实结果回传给你，你再基于结果给出最终回答：\n"
     "[[QUERY]]\n"
     "```python\n"
     "读取环境变量 FILE_1_PATH、FILE_2_PATH… 指定的 Excel 文件、用 print 输出答案的完整代码\n"
@@ -345,46 +356,10 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
         log_usage(user["id"], "chat_error", {"code": e.code})
         return fail(e.code, e.message)
 
-    # 数据问答：提取 QUERY 块 → 沙箱执行 → 结果拼在回复后面。
+    # 数据问答：提取 QUERY 块 → 沙箱执行 → 结果回灌模型合成最终回答（Agent 化）。
     # 任何失败只附错误文本，聊天主流程不中断（file/mock 模式 LLM 不产标记，天然不触发）
-    query_note = ""
-    q_blocks = _QUERY_RE.findall(reply)
-    reply = _QUERY_RE.sub("", reply)
-    if q_blocks:
-        if not file_paths:
-            query_note = "\n\n⚠️ 当前会话还没有文件，先上传文件才能查询数据。"
-        else:
-            code = extract_python_code(q_blocks[0])
-            if not code:
-                query_note = "\n\n⚠️ 未解析出可用的查询代码，请换个说法再问一次。"
-            else:
-                q = query_excel_data(code, file_paths, user["id"])
-                # 失败带原因自动重试一次（多为禁 import/敏感语句，让模型自己修正）
-                if not q.get("ok"):
-                    try:
-                        retry_reply = llm_chat(
-                            base_messages
-                            + [{"role": "assistant", "content": reply},
-                               {"role": "user", "content":
-                                "你上次输出的查询代码未通过安全检查或执行失败："
-                                + _tidy_query_error(q.get("error", ""))
-                                + "。请修正后重新输出完整查询代码（仍需只读、"
-                                  "禁止 import os/sys/pathlib 等系统模块、不整表打印）。"}],
-                            purpose="chat", llm_cfg=llm_cfg, user_id=user["id"],
-                        )
-                        retry_blocks = _QUERY_RE.findall(retry_reply)
-                        retry_code = extract_python_code(retry_blocks[0]) if retry_blocks else ""
-                        if retry_code:
-                            q2 = query_excel_data(retry_code, file_paths, user["id"])
-                            if q2.get("ok"):
-                                q = q2
-                    except Exception:  # noqa: BLE001 重试是加分项，失败沿用原错误，绝不 500
-                        log.warning("QUERY 自动重试失败（沿用原错误）", exc_info=True)
-                query_note = (("\n\n📊 查询结果：\n" + q["stdout"]) if q.get("ok")
-                              else ("\n\n⚠️ 数据查询未成功："
-                                    + _tidy_query_error(q.get("error", "未知错误"))))
-                log_usage(user["id"], "chat_query",
-                          {"conv_id": conv_id, "ok": bool(q.get("ok"))})
+    reply, query_note = _execute_query(reply, base_messages, file_paths,
+                                       llm_cfg, user["id"], conv_id)
 
     # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
@@ -401,6 +376,72 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
 
 def _sse(obj: dict) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+def _execute_query(reply: str, base_messages: list[dict], file_paths: list,
+                   llm_cfg, user_id: int, conv_id: int) -> tuple[str, str]:
+    """执行 reply 中的 QUERY 块，Agent 化回灌后返回 (reply, query_note)。
+
+    Agent 化：查询跑完把**真实结果交回模型**，由它基于结果组织最终回答
+    （旧行为是模型没见过结果就把原始 stdout 拼在它凭空写的话后面，常脱节）。
+    任何失败/回灌异常都只附错误或沿用原回复，聊天主流程绝不中断（不 500）。"""
+    q_blocks = _QUERY_RE.findall(reply)
+    reply = _QUERY_RE.sub("", reply)
+    if not q_blocks:
+        return reply, ""
+    if not file_paths:
+        return reply, "\n\n⚠️ 当前会话还没有文件，先上传文件才能查询数据。"
+    code = extract_python_code(q_blocks[0])
+    if not code:
+        return reply, "\n\n⚠️ 未解析出可用的查询代码，请换个说法再问一次。"
+    q = query_excel_data(code, file_paths, user_id)
+    # 失败带原因自动重试一次（多为禁 import/敏感语句，让模型自己修正）
+    if not q.get("ok"):
+        try:
+            retry_reply = llm_chat(
+                base_messages
+                + [{"role": "assistant", "content": reply},
+                   {"role": "user", "content":
+                    "你上次输出的查询代码未通过安全检查或执行失败："
+                    + _tidy_query_error(q.get("error", ""))
+                    + "。请修正后重新输出完整查询代码（仍需只读、"
+                      "禁止 import os/sys/pathlib 等系统模块、不整表打印）。"}],
+                purpose="chat", llm_cfg=llm_cfg, user_id=user_id,
+            )
+            retry_blocks = _QUERY_RE.findall(retry_reply)
+            retry_code = extract_python_code(retry_blocks[0]) if retry_blocks else ""
+            if retry_code:
+                q2 = query_excel_data(retry_code, file_paths, user_id)
+                if q2.get("ok"):
+                    q = q2
+        except Exception:  # noqa: BLE001 重试是加分项，失败沿用原错误，绝不 500
+            log.warning("QUERY 自动重试失败（沿用原错误）", exc_info=True)
+    if not q.get("ok"):
+        note = ("\n\n⚠️ 数据查询未成功：" + _tidy_query_error(q.get("error", "未知错误")))
+        log_usage(user_id, "chat_query", {"conv_id": conv_id, "ok": False})
+        return reply, note
+    # —— 结果回灌：模型基于真实查询数据给出最终回答，而不是甩原始输出 ——
+    try:
+        final = llm_chat(
+            base_messages
+            + [{"role": "assistant", "content": reply},
+               {"role": "user", "content":
+                "系统已按你的查询代码执行完毕，真实查询结果如下：\n"
+                + (q["stdout"] or "")
+                + "\n\n请基于上面的**真实查询结果**给出最终回答：先用大白话给结论，"
+                  "再简单解释；数字必须与查询结果完全一致，禁止编造或心算；"
+                  "结果与预期不符就如实说明。不要输出任何 [[QUERY]] / [[CONFIRM]] "
+                  "标记，也不要复述查询过程。"}],
+            purpose="chat", llm_cfg=llm_cfg, user_id=user_id,
+        )
+        final = _QUERY_RE.sub("", (final or "")).strip()
+        if final:
+            reply = final
+    except Exception:  # noqa: BLE001 回灌失败沿用原回复，绝不 500
+        log.warning("查询结果回灌失败（沿用原回复）", exc_info=True)
+    query_note = "\n\n📊 查询结果：\n" + q["stdout"]
+    log_usage(user_id, "chat_query", {"conv_id": conv_id, "ok": True})
+    return reply, query_note
 
 
 # —— 协作式打断（语音通话插话 / 关页兜底） ——
@@ -534,45 +575,10 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
         if holder["done"]:
             return  # 生成期间被打断：部分回复已由打断方落库，跳过后处理与最终落库
 
-        # —— 2. QUERY 数据问答：执行与重试逻辑与 post_message 逐字同构 ——
+        # —— 2. QUERY 数据问答：执行/回灌逻辑与 post_message 共用 _execute_query ——
         try:
-            query_note = ""
-            q_blocks = _QUERY_RE.findall(reply)
-            reply = _QUERY_RE.sub("", reply)
-            if q_blocks:
-                if not file_paths:
-                    query_note = "\n\n⚠️ 当前会话还没有文件，先上传文件才能查询数据。"
-                else:
-                    code = extract_python_code(q_blocks[0])
-                    if not code:
-                        query_note = "\n\n⚠️ 未解析出可用的查询代码，请换个说法再问一次。"
-                    else:
-                        q = query_excel_data(code, file_paths, user["id"])
-                        if not q.get("ok"):
-                            try:
-                                retry_reply = llm_chat(
-                                    base_messages
-                                    + [{"role": "assistant", "content": reply},
-                                       {"role": "user", "content":
-                                        "你上次输出的查询代码未通过安全检查或执行失败："
-                                        + _tidy_query_error(q.get("error", ""))
-                                        + "。请修正后重新输出完整查询代码（仍需只读、"
-                                          "禁止 import os/sys/pathlib 等系统模块、不整表打印）。"}],
-                                    purpose="chat", llm_cfg=llm_cfg, user_id=user["id"],
-                                )
-                                retry_blocks = _QUERY_RE.findall(retry_reply)
-                                retry_code = extract_python_code(retry_blocks[0]) if retry_blocks else ""
-                                if retry_code:
-                                    q2 = query_excel_data(retry_code, file_paths, user["id"])
-                                    if q2.get("ok"):
-                                        q = q2
-                            except Exception:  # noqa: BLE001
-                                log.warning("QUERY 自动重试失败（沿用原错误）", exc_info=True)
-                        query_note = (("\n\n📊 查询结果：\n" + q["stdout"]) if q.get("ok")
-                                      else ("\n\n⚠️ 数据查询未成功："
-                                            + _tidy_query_error(q.get("error", "未知错误"))))
-                        log_usage(user["id"], "chat_query",
-                                  {"conv_id": conv_id, "ok": bool(q.get("ok"))})
+            reply, query_note = _execute_query(reply, base_messages, file_paths,
+                                               llm_cfg, user["id"], conv_id)
 
             clean, confirm = _extract_confirm(reply.strip())
             final_reply = (clean + query_note).strip()

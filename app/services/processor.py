@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 JOBS_DIR = BASE_DIR / "data" / "jobs"
 RUNNER_PATH = BASE_DIR / "app" / "worker" / "runner.py"
 MAX_ROUNDS = 2  # 首次 + 1 次自动修复
+AUTO_RESOLVE_MAX = 2  # 勘察歧义自动接力：AI 自答补口径后重新勘察的上限（超限抛回客户）
 PROBE_MAX_CHARS = 4000  # 勘察轮 stdout 注入计算轮的字数上限
 TRACEBACK_LIMIT = 1500
 MAX_OUTPUTS = 10  # 单次处理最多收集的结果文件数（兜底上限）
@@ -338,6 +339,57 @@ def _build_probe_messages(instruction: str, files_info: list[dict],
         {"role": "system", "content": PROBE_SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(user_parts)},
     ]
+
+
+# —— 勘察歧义自动接力（Agent 化）——
+_RESOLVE_SYSTEM_PROMPT = (
+    "你是表格处理的前置口径审核员。勘察阶段提出的问题，你要先尽力自己答复——"
+    "你可用的依据只有三样：处理需求原文、文件结构摘要、最近对话上下文。三选一：\n"
+    "1) 能从依据中**确定**答案（客户已经说过的口径、结构摘要里真实存在的列、"
+    "需求里写明的源文件与规则）→ 输出补充口径块：\n"
+    "[[AMEND]]\n"
+    "给执行 AI 的补充口径（具体到文件、列名、匹配规则，并写清依据来自哪个事实）\n"
+    "[[/AMEND]]\n"
+    "2) 只有客户才知道的信息（时间范围偏好、业务规则取舍、依据里查不到的事实）→ "
+    "输出转达块：\n"
+    "[[ASK]]\n"
+    "用大白话把问题向客户问清楚（一次最多 2 个最要紧的问题）\n"
+    "[[/ASK]]\n"
+    "铁律：AMEND 里**禁止编造**依据中没有的列名、文件名、取值映射或业务规则——"
+    "拿不准到底选哪个时一律 ASK。只输出一个标记块，不要任何其他文字。\n"
+)
+
+
+def _auto_resolve_questions(questions: str, instruction: str, files_info: list[dict],
+                            history: list[dict], llm_cfg, user_id: int) -> dict | None:
+    """勘察歧义自动接力：让模型依据上下文在「自行补充口径」与「转达客户」间裁决。
+
+    返回 {"kind":"amend","text":补口径} / {"kind":"ask","text":问客户的话} / None（无法裁决）。
+    LLM 抛错由调用方兜底为 None → 回到旧行为（原样抛 NEED_CONFIRM）。"""
+    user_parts = _files_preamble(files_info)
+    user_parts += [
+        "【处理需求】", instruction, "",
+        "【勘察阶段提出的问题】", questions, "",
+    ]
+    if history:
+        user_parts += ["【最近对话上下文】"]
+        for m in history[-6:]:
+            user_parts.append(f"{m['role']}: {m['content'][:300]}")
+    reply = llm_chat(
+        [{"role": "system", "content": _RESOLVE_SYSTEM_PROMPT},
+         {"role": "user", "content": "\n".join(user_parts)}],
+        purpose="chat", llm_cfg=llm_cfg, user_id=user_id)
+    m = re.search(r"\[\[AMEND\]\](.*?)\[\[/AMEND\]\]", reply or "", re.S)
+    if m:
+        text = " ".join(m.group(1).split()).strip()
+        if text:
+            return {"kind": "amend", "text": text[:1200]}
+    m = re.search(r"\[\[ASK\]\](.*?)\[\[/ASK\]\]", reply or "", re.S)
+    if m:
+        text = " ".join(m.group(1).split()).strip()
+        if text:
+            return {"kind": "ask", "text": text[:600]}
+    return None
 
 
 def _build_messages(instruction: str, files_info: list[dict], history: list[dict],
@@ -810,12 +862,15 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     # （真实表头/列名/业务词对应列/全表关键字命中/输出口径），stdout 注入计算轮。
     # 勘察是增强步骤：首次失败带反馈自动重试一次（此前一次拒绝就静默跳过，
     # 计算轮缺勘察数据容易算错），仍失败只记日志、退化为按摘要直接计算，绝不让任务失败。
-    probe_text = ""
-    try:
-        probe_feedback = ""
+    # 封装为可重跑的 _do_probe：补口径后会重新勘察（自动接力环）。
+    def _do_probe(instr: str) -> tuple[str, str]:
+        """跑一轮勘察。返回 (probe_text, need_confirm_questions)；失败退化返回 ("","")。"""
+        p_text = ""
+        p_feedback = ""
+        p_questions = ""
         for p_attempt in (() if create_mode else (1, 2)):  # r49 新建模式无表可勘察，直接跳过
-            preply = llm_chat(_build_probe_messages(instruction, files_info, history,
-                                                    probe_feedback),
+            preply = llm_chat(_build_probe_messages(instr, files_info, history,
+                                                    p_feedback),
                               purpose="code", llm_cfg=llm_cfg, user_id=user_id)
             pcode = extract_python_code(preply)
             if not pcode:
@@ -823,18 +878,18 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                             user_id, p_attempt, len(preply or ""),
                             (preply or "").replace("\n", " ")[:200],
                             (preply or "").replace("\n", " ")[-200:])
-                probe_feedback = ("上一次回复中没有 ```python 代码块。"
-                                  "请只输出一个完整的只读 python 勘察代码块，不要输出其他内容。")
+                p_feedback = ("上一次回复中没有 ```python 代码块。"
+                              "请只输出一个完整的只读 python 勘察代码块，不要输出其他内容。")
                 continue
             pviolations = ast_security_check(pcode)
             if pviolations:
                 log.warning("勘察轮代码被安全检查拒绝 uid=%s 第%s次 %s",
                             user_id, p_attempt, "；".join(pviolations[:5]))
-                probe_feedback = ("上一次勘察代码被安全检查拒绝："
-                                  + "；".join(pviolations[:5])
-                                  + "。禁止调用 globals()/locals()/vars()/getattr() 等，"
-                                    "需要全部文件路径时显式写出 [FILE_1_PATH, FILE_2_PATH, ...]。"
-                                    "请移除这些内容后重新输出完整的只读勘察代码。")
+                p_feedback = ("上一次勘察代码被安全检查拒绝："
+                              + "；".join(pviolations[:5])
+                              + "。禁止调用 globals()/locals()/vars()/getattr() 等，"
+                                "需要全部文件路径时显式写出 [FILE_1_PATH, FILE_2_PATH, ...]。"
+                                "请移除这些内容后重新输出完整的只读勘察代码。")
                 continue
             p_dir = BASE_DIR / "data" / "users" / str(user_id) / "files" / uuid.uuid4().hex
             p_dir.mkdir(parents=True, exist_ok=True)
@@ -844,24 +899,54 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             finally:
                 shutil.rmtree(p_dir, ignore_errors=True)  # 勘察产物不落地
             if pres.get("ok"):
-                probe_text = (pres.get("stdout") or "").strip()[:PROBE_MAX_CHARS]
-                log.info("勘察轮完成 uid=%s stdout=%d字", user_id, len(probe_text))
-                questions = _probe_need_confirm(probe_text)
-                if questions:
-                    # 勘察发现无法自行裁定的歧义：把问题抛回客户，绝不带着疑问硬算
-                    log.info("勘察轮需客户确认（中止本次处理）uid=%s %s",
-                             user_id, questions[:200])
-                    return fail("NEED_CONFIRM",
-                                f"处理前 AI 需要先和你确认：{questions}"
-                                "。请在聊天中答复后再开始处理。")
-                break  # 勘察成功，进入计算轮
+                p_text = (pres.get("stdout") or "").strip()[:PROBE_MAX_CHARS]
+                log.info("勘察轮完成 uid=%s stdout=%d字", user_id, len(p_text))
+                p_questions = _probe_need_confirm(p_text)
+                break  # 勘察成功
             p_err = (pres.get("traceback") or pres.get("stderr") or "")[:TRACEBACK_LIMIT]
             log.warning("勘察轮执行失败 uid=%s 第%s次 %s", user_id, p_attempt, p_err[:300])
-            probe_feedback = f"上一次勘察代码执行报错：\n{p_err}"
-        # 循环走完仍无 probe_text → 按原设计退化为按结构摘要直接计算（已记日志）
+            p_feedback = f"上一次勘察代码执行报错：\n{p_err}"
+        return p_text, p_questions
+
+    try:
+        probe_text, probe_questions = _do_probe(instruction)
     except Exception:  # noqa: BLE001 - 勘察异常绝不阻断任务
         log.exception("勘察轮异常（已忽略，按摘要直接计算）uid=%s", user_id)
-        probe_text = ""
+        probe_text, probe_questions = "", ""
+
+    # 2.6) 勘察歧义自动接力（Agent 化）：勘察提出的问题先由 AI 依据上下文自己答
+    # （补口径→重新勘察），只有真正依赖客户主观输入的才抛回客户。
+    # 任一环节异常/无法裁决 → 立即回到旧行为（原样抛 NEED_CONFIRM），兜底不丢。
+    auto_round = 0
+    while probe_questions and auto_round < AUTO_RESOLVE_MAX:
+        try:
+            resolution = _auto_resolve_questions(probe_questions, instruction,
+                                                 files_info, history, llm_cfg, user_id)
+        except Exception:  # noqa: BLE001
+            log.exception("勘察歧义自动接力异常（回到人工确认）uid=%s", user_id)
+            resolution = None
+        if not resolution or resolution.get("kind") != "amend":
+            if resolution and resolution.get("kind") == "ask":
+                probe_questions = resolution["text"]  # 转达版：更清晰的问法
+            break
+        log.info("勘察歧义自动补口径 uid=%s round=%s %s",
+                 user_id, auto_round + 1, resolution["text"][:200])
+        instruction = (f"{instruction}\n"
+                       f"【补充口径（AI 依据上下文自查后追加）】{resolution['text']}")
+        auto_round += 1
+        try:
+            probe_text, probe_questions = _do_probe(instruction)
+        except Exception:  # noqa: BLE001 - 补口径后勘察异常沿用上一轮勘察结果（表结构没变）
+            log.exception("补口径后勘察异常（沿用上一轮勘察结果）uid=%s", user_id)
+            probe_questions = ""
+
+    if probe_questions:
+        # 自动接力仍未裁定（或模型只能转达客户）：把问题抛回客户，绝不带着疑问硬算
+        log.info("勘察轮需客户确认（中止本次处理）uid=%s %s",
+                 user_id, probe_questions[:200])
+        return fail("NEED_CONFIRM",
+                    f"处理前 AI 需要先和你确认：{probe_questions}"
+                    "。请在聊天中答复后再开始处理。")
 
     # 3) 重试循环
     retry_feedback = ""
