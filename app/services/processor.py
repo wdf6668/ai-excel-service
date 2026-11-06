@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 
 JOBS_DIR = BASE_DIR / "data" / "jobs"
 RUNNER_PATH = BASE_DIR / "app" / "worker" / "runner.py"
-MAX_ROUNDS = 2  # 首次 + 1 次自动修复
+MAX_ROUNDS = 3  # 首次 + 2 次自动修复（第 2 次修复带「换路线」指令，不许重复失败思路）
 AUTO_RESOLVE_MAX = 2  # 勘察歧义自动接力：AI 自答补口径后重新勘察的上限（超限抛回客户）
 PROBE_MAX_CHARS = 4000  # 勘察轮 stdout 注入计算轮的字数上限
 TRACEBACK_LIMIT = 1500
@@ -118,6 +118,13 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
    **禁止在摘要里出现任何服务器路径/物理位置**（/opt、/home、盘符、目录层级等客户看不到也访问不到，
    一律不写）；生成结果一律表述为「文件已保存到『我的文件』列表，可下载」+《文件名》，
    输入文件同理只说文件名，不说它存在服务器哪里。
+8b. **按勘察计划分步执行、分步自证（拆任务死磕）**：勘察结果里带【执行计划】时，
+   按步骤N 顺序组织代码，每个步骤前写一行 `# 步骤N` 注释；计划里的**每个中间核对点
+   必须单独 print 一行**「步骤N：…」（例：print(f"步骤2：读入 {len(df)} 条")）——
+   禁止只把数字堆在最后一行总摘要里，分步数字是给对账复核与出错定位用的；最后一行
+   仍是完整处理摘要。**执行中任何一步与计划对不上（读入行数不符、键交集=0、命中率
+   100%、列不存在），禁止硬走下去**：停下来换路线（换候选列/换读取参数/换比对方向）
+   重走该步，可连续换，直到数字链条自洽；改过路线必须在摘要写明「原计划X改为Y及原因」。
 9. 读取客户 Excel 必须用统一确定性读取器，禁止直接 pd.read_excel（它自动猜类型，
    会让手机号/编号变科学计数、前导零丢失、合并单元格读成空值、日期误判）：
    from app.services.excel_reader import read_excel
@@ -177,7 +184,7 @@ PROBE_SYSTEM_PROMPT = """你是一名资深数据工程师的勘察助手。现�
    需要全部文件路径时显式写出
    [FILE_1_PATH, FILE_2_PATH, ...]，**严禁用 globals()/locals() 等枚举变量**（会被拒绝）。
 
-勘察必须回答三个问题（中文 print，分段清晰）：
+勘察必须回答四个问题（中文 print，分段清晰）：
 【一、表格里到底是什么】每个相关 sheet：read_excel 实际读到的列名清单与行数；判断表头
 判定是否正确（列名像真字段名=对，默认读即可、结论写「不要传 header_row」；出现 列1..列N
 或重复大标题=错，写出应改用的 header_row=N，N=真字段名行的1-based行号）；关键列的前几个
@@ -190,8 +197,15 @@ PROBE_SYSTEM_PROMPT = """你是一名资深数据工程师的勘察助手。现�
 几乎一定是选错了键或表，必须换候选列重算验证后才能下结论。
 【三、客户要的是什么】明确输出物（哪些行算结果、单文件=原文件加新表/多文件=新工作簿、
 文件名意图）、比对口径（用哪列做键、去不重、空值怎么办），以及可能让计算出错的坑。
+【四、执行计划（拆任务）】把接下来的计算拆成 3~6 个步骤，每行以「步骤N：」开头写清：
+读哪个表哪列 → 怎么清洗/转换 → 怎么比对/汇总 → 中间核对点 → 写出结果文件。
+计划里**必须包含至少一个可自证的中间核对点**（如「步骤2：读入 705 条」「步骤3：键交集
+N 条」）——执行代码要按此分步 print 中间规模，哪步对不上一眼就能定位。
+计划是路线图不是枷锁：执行中发现某步走不通（键交集=0、全量命中、列不存在），按实际
+数据换候选列/换路线重走，并在摘要写明改了哪步。
 
-print 最后一行以【勘察结论】开头，3 行以内概括：表头行位置、选定匹配列、输出口径。
+print 最后一行以【勘察结论】开头，3 行以内概括：表头行位置、选定匹配列、输出口径；
+随后另起【执行计划】段列出步骤N 各行。
 **例外——无法自行裁定时把问题抛回客户**：若存在至少两个候选列都无法排除、表头位置无法
 确定、或需求口径完全无法理解的情况（没法用合理假设推进计算），【勘察结论】改写成
 「【需确认】+ 最多2个具体问题」（例：【需确认】①姓名在第2列还是第3列？②日期取哪一段？），
@@ -328,9 +342,11 @@ def _build_probe_messages(instruction: str, files_info: list[dict],
     user_parts += [
         "【处理需求】", instruction, "",
         "现在进入**勘察阶段**：你还没有亲眼核实过表格。请只输出一个只读 ```python 代码块"
-        "（禁止写文件、禁止修改数据），执行后用 print 输出你的勘察结论，回答三个问题："
+        "（禁止写文件、禁止修改数据），执行后用 print 输出你的勘察结论，回答四个问题："
         "①表格里到底是什么（真实表头行/列名/行数/样例值）；②客户说的业务词对应哪一列"
-        "（选中列名+数据证据）；③客户要什么（输出形态与口径、发现的结构陷阱）。",
+        "（选中列名+数据证据）；③客户要什么（输出形态与口径、发现的结构陷阱）；"
+        "④执行计划——把计算拆成 3~6 个「步骤N：」（含至少一个中间规模核对点，"
+        "供下一步分步自证定位错误）。",
     ]
     if history:
         user_parts += ["", "【最近对话上下文】"]
@@ -420,6 +436,9 @@ def _build_messages(instruction: str, files_info: list[dict], history: list[dict
             "", "【勘察结果（你上一步只读脚本亲眼核实的表格事实）】", probe_text,
             "生成计算代码必须与勘察结果一致：表头行、列名、匹配列、口径都以勘察结果为准；"
             "若勘察结果与上面的【文件结构】摘要不一致，一律以勘察结果为准。",
+            "勘察结果里的【执行计划】是你的初始路线：按步骤N 分步实现并在核对点 print "
+            "中间规模自证；执行中发现某步走不通就当场换路线（换列/换读法/换比对方向）"
+            "重走，禁止硬走一条走不通的路。",
         ]
     if history:
         user_parts += ["", "【最近对话上下文】"]
@@ -810,6 +829,16 @@ def process_excel_request(user_id: int, file_ids: list[int], instruction: str,
         result = fail("INTERNAL_ERROR", "处理过程出现内部错误，请重试")
     if not result.get("ok"):
         _persist_failure(conversation_id, result.get("error") or {})
+        # 失败也沉淀记忆（教训类，后台线程）：让同类错误下次不再犯。
+        # NEED_CONFIRM/未开通/缺文件不是代码教训，不值得记。
+        err = result.get("error") or {}
+        if err.get("code") not in ("NEED_CONFIRM", "LLM_NOT_GRANTED", "NO_FILE"):
+            try:
+                extract_async(user_id, instruction, "",
+                              error=f"{err.get('code')}：{err.get('message')}"
+                                    + (f"；{err.get('detail')[:400]}" if err.get("detail") else ""))
+            except Exception:  # noqa: BLE001 - 记忆是增强，绝不影响结果返回
+                log.exception("失败教训沉淀调度失败 uid=%s", user_id)
     else:
         # 成功后后台沉淀该客户的长期记忆（不阻塞交付；失败只记日志）
         try:
@@ -1019,6 +1048,15 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     retry_feedback = ""
     last_failure = fail("PROCESS_FAILED", "处理失败，请重试")
     rounds = 0
+    # 换路线死磕指令：第 1 次修复失败后（还剩最后一次机会）附加到任何反馈尾部——
+    # 禁止重复已证明走不通的思路，必须换角度重新拆解。
+    _SWITCH_HINT = (
+        "【换路线要求——只剩最后一次机会】上一次的思路已被证明走不通，"
+        "**禁止重复同样的读取方式/匹配列/聚合方法**。换角度重新拆解："
+        "①核对文件编号与列名是否取错，换候选列重试；②换处理路线"
+        "（先合并再过滤 vs 先过滤再合并、正向匹配 vs 反向差集）；"
+        "③把任务拆成小步骤，每步 print 中间规模自证，定位到底哪一步数字对不上，"
+        "再针对那一步修正。按新路线输出完整代码。\n\n")
     for round_no in range(1, MAX_ROUNDS + 1):
         rounds = round_no
         reply = llm_chat(_build_messages(instruction, files_info, history,
@@ -1039,6 +1077,8 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                         (reply or "").replace("\n", " ")[-200:])
             last_failure = fail("NO_CODE", f"第{round_no}轮：大模型未返回有效代码，请重试")
             retry_feedback = "上一次回复中没有 ```python 代码块。请只输出一个完整的 python 代码块，不要输出其他任何内容。"
+            if round_no >= MAX_ROUNDS - 1:
+                retry_feedback = _SWITCH_HINT + retry_feedback
             continue
 
         violations = ast_security_check(code)
@@ -1048,6 +1088,8 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             last_failure = fail("CODE_REJECTED",
                                 f"生成的代码包含不被允许的操作：{'；'.join(violations[:5])}")
             retry_feedback = "上一次代码被安全检查拒绝：" + "；".join(violations[:5]) + "。请移除这些内容后重新输出完整代码。"
+            if round_no >= MAX_ROUNDS - 1:
+                retry_feedback = _SWITCH_HINT + retry_feedback
             continue
 
         # 执行 + 产物校验（与校验轮修复共用同一执行路径，行为一处维护）
@@ -1066,16 +1108,18 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                     f"处理失败（已自动重试{MAX_ROUNDS - 1}次），请调整需求后重试",
                     detail=(result.get("traceback") or result.get("stderr") or "")[:TRACEBACK_LIMIT])
             retry_feedback = run_fb
+            if round_no >= MAX_ROUNDS - 1:
+                retry_feedback = _SWITCH_HINT + (retry_feedback or "")
             continue
 
-        # 3.5) 校验轮（r45）：至多 2 次校验 + 1 次修复——修完必二校；
-        # 判不通过但没给修复代码 → 带疑点反馈重新生成再算，不把可疑结果硬交付；
-        # 两轮后仍有疑点 → 照常交付并把疑点写进摘要让客户核对。任何异常绝不把
-        # 已成功的处理倒退为失败（校验是增强不是门禁）。
+        # 3.5) 校验轮（r45/r52）：至多 3 次校验 + 2 次修复——第 2 次修复强制换角度，
+        # 不许重复上一次修法；修完必再校；判不通过但没给修复代码 → 带疑点反馈重新
+        # 生成再算，不把可疑结果硬交付；预算耗尽仍有疑点 → 照常交付并把疑点写进摘要
+        # 让客户核对。任何异常绝不把已成功的处理倒退为失败（校验是增强不是门禁）。
         try:
             v_note = ""
-            v_done_fix = False
-            for v_attempt in (1, 2):
+            v_fixes = 0  # 已用修复预算（上限 2）
+            for v_attempt in (1, 2, 3):
                 v_facts = _output_facts(produced)
                 vreply = llm_chat(
                     _build_verify_messages(instruction, files_info, code,
@@ -1088,13 +1132,13 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                              user_id, v_attempt, rounds, len(produced))
                     v_note = ""
                     break
-                log.warning("校验轮不通过 uid=%s attempt=%s 已修过=%s %s",
-                            user_id, v_attempt, v_done_fix, v_reason[:300])
-                if v_done_fix:
-                    # 修复后的二校仍不过 → 按疑点标注交付
+                log.warning("校验轮不通过 uid=%s attempt=%s 已修=%s次 %s",
+                            user_id, v_attempt, v_fixes, v_reason[:300])
+                if v_fixes >= 2:
+                    # 修复预算耗尽仍不过 → 按疑点标注交付
                     v_note = v_reason
                     break
-                v_done_fix = True
+                v_fixes += 1
 
                 v_code_to_run = v_code
                 if not v_code_to_run:
@@ -1107,6 +1151,12 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                         v_msgs[-1]["content"] += (
                             "\n\n【质检发现的问题（必须解决后再输出代码）】\n"
                             + v_reason[:TRACEBACK_LIMIT])
+                        if v_fixes >= 2:
+                            # 第 2 次修复：反固化——禁止重复上一次没修掉疑点的思路
+                            v_msgs[-1]["content"] += (
+                                "\n\n【换角度要求】上一次修复未能消除疑点，"
+                                "禁止用同样的方式再改一遍：换匹配列/换读取参数/"
+                                "换核对方向重新推导，分步 print 中间规模定位疑点根源。")
                         v_gen = llm_chat(v_msgs, purpose="code", llm_cfg=llm_cfg,
                                          user_id=user_id)
                         v_code_to_run = extract_python_code(v_gen)
@@ -1127,13 +1177,15 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                     v_code_to_run, input_paths, user_id)
                 if not v_ok:
                     log.warning("校验轮修复执行失败 uid=%s %s %s", user_id, v_ec, v_em)
-                    v_note = v_reason
-                    break
+                    if v_fixes >= 2:
+                        v_note = v_reason
+                        break
+                    continue  # 还有修复预算 → 下一次换角度重修，不死交付半截结果
                 produced, result, code = v_produced, vres, v_code_to_run
                 log.warning("校验轮已自动重算成功 uid=%s attempt=%s 产物=%s 摘要=%s",
                             user_id, v_attempt, [p.name for p in v_produced],
                             (vres.get("stdout") or "").replace("\n", " ")[:200])
-                # 修复成功 → 循环自然进入第 2 次（二校）
+                # 修复成功 → 循环自然进入下一次校验（修完必再校）
             if v_note:
                 # 仍有疑点：原结果照常交付，疑点附在 print 摘要后（会进 ✅ 消息）
                 result = dict(result)
@@ -1242,7 +1294,10 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                             + "\n\n注意：重算代码必须按规范 print 处理摘要——开头写明"
                               "已生成的《文件名》，随后给出『源数据 N 条 → 各步过滤/命中 "
                               "→ 结果 M 条』的数字链条（数字来自计算变量），否则客户"
-                              "无法核对结果。")
+                              "无法核对结果。**换路线重算**：禁止照抄上一版算法只改细枝"
+                              "末节——先核对文件编号/匹配列是否取错，换候选列或换比对方向"
+                              "（正向匹配 vs 反向差集）重新推导，每步中间规模 print 出来，"
+                              "对上差异根因后再写结果。")
                         rc_reply = llm_chat(rc_msgs, purpose="code",
                                             llm_cfg=llm_cfg, user_id=user_id)
                         rc_code = extract_python_code(rc_reply)

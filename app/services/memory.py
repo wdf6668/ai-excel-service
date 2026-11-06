@@ -116,25 +116,32 @@ def memory_block(user_id: int) -> str:
     if not entries:
         return ""
     body = "\n".join(f"- {e}" for e in entries)
-    return ("\n【该客户的长期记忆（跨会话生效的既定口径，回答与生成代码都要遵守；"
+    return ("\n【该客户的长期记忆（跨会话生效的既定口径与教训，回答与生成代码都要遵守；"
             "客户本次需求明确改口的，以本次为准）】\n" + body + "\n")
 
 
-# —— 自动沉淀：处理成功后，从「需求+成功摘要」提炼跨会话仍有用的确定口径 ——
+# —— 自动沉淀：处理成功/失败后，从「需求+结果」提炼跨会话仍有用的口径与教训 ——
 _EXTRACT_SYSTEM = (
-    "你是客户的长期记忆整理员。从「本次处理需求」与「处理成功摘要」中提取"
-    "**跨会话仍然有用的确定口径**，每条一行、一行一条，最多 2 条。\n"
-    "值得记的：术语/简称映射（例：捷付通=河南捷付通商贸有限公司的简称）、"
-    "该客户常用的匹配列/统计口径、客户明确表达的偏好（结果文件保留原格式等）。\n"
+    "你是客户的长期记忆整理员。从「本次处理需求」与「处理结果」中提取"
+    "**跨会话仍然有用的条目**，每条一行、一行一条，最多 3 条，分两类：\n"
+    "- 以「口径：」开头——确定的业务口径：术语/简称映射（例：口径：捷付通=河南捷付通"
+    "商贸有限公司的简称）、该客户常用的匹配列/统计规则、客户明确表达的偏好。\n"
+    "- 以「教训：」开头——本次执行踩过的坑与正确做法（例：教训：该客户名单只有客户"
+    "名称列，比对要先按客户名称到文件B查所属代理商名称，不能在名单里找代理商列）。"
+    "处理失败时重点提取教训：写清错在哪、下次正确的做法是什么，让同类任务不再重犯。\n"
     "禁止记的：一次性数字结果（金额/行数/排名）、只在本次有效的临时信息、"
-    "服务器路径、猜测或未被本次执行证实的东西。\n"
-    "每条必须是自足的一句话（10~60字），不带列表符号以外的装饰。"
-    "没有值得记的就只输出一行：无"
+    "服务器路径、猜测或未被本次执行证实的东西；失败原因若与代码/口径无关"
+    "（需要客户确认、AI 未开通、没有上传文件），不要记。\n"
+    "每条必须是自足的一句话（10~60字），以「口径：」或「教训：」开头，"
+    "不带列表符号以外的装饰。没有值得记的就只输出一行：无"
 )
 
 
-def extract_async(user_id: int, instruction: str, summary: str) -> None:
-    """处理成功后在后台线程沉淀记忆（不阻塞交付；任何失败只记日志）。"""
+def extract_async(user_id: int, instruction: str, summary: str,
+                  error: str | None = None) -> None:
+    """处理结束（成功或失败）后在后台线程沉淀记忆（不阻塞交付；任何失败只记日志）。
+
+    error 非空=失败任务：从错误与需求中提取「教训」类记忆（同类错误不再犯）。"""
 
     def _worker() -> None:
         try:
@@ -144,19 +151,24 @@ def extract_async(user_id: int, instruction: str, summary: str) -> None:
             if llm_cfg is None:
                 return
             existing = load_entries(user_id)
-            user = ("【本次处理需求】\n" + (instruction or "")[:1500] +
-                    "\n\n【处理成功摘要】\n" + (summary or "")[:800])
+            if error:
+                user = ("【本次处理需求】\n" + (instruction or "")[:1500] +
+                        "\n\n【本次处理失败信息】\n" + str(error)[:800] +
+                        "\n\n【处理结果】\n失败（未产出可用结果）")
+            else:
+                user = ("【本次处理需求】\n" + (instruction or "")[:1500] +
+                        "\n\n【处理成功摘要】\n" + (summary or "")[:800])
             if existing:
                 user += ("\n\n【已有记忆（禁止重复记录）】\n" +
                          "\n".join(f"- {e}" for e in existing[:30]))
-            user += "\n\n请输出要新增的记忆（最多 2 条，每条一行以 - 开头），没有则输出「无」。"
+            user += "\n\n请输出要新增的记忆（最多 3 条，每条一行以 - 开头），没有则输出「无」。"
             reply = llm_chat(
                 [{"role": "system", "content": _EXTRACT_SYSTEM},
                  {"role": "user", "content": user}],
                 purpose="chat", llm_cfg=llm_cfg, user_id=user_id)
             items = [ln.strip() for ln in (reply or "").splitlines()
                      if ln.strip().startswith(("-", "·", "•"))]
-            items = [_norm(i) for i in items if _norm(i) and _norm(i) != "无"][:2]
+            items = [_norm(i) for i in items if _norm(i) and _norm(i) != "无"][:3]
             if items:
                 added = add_entries(user_id, items)
                 log.info("记忆自动沉淀 uid=%s 新增=%s %s", user_id, added, items)
