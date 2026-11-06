@@ -101,6 +101,21 @@ CHAT_SYSTEM_PROMPT = (
     "**反问必须附带你已查到的事实**（例：「名单里只有【客户名称】列，没有交易记录，"
     "要比对需要再传交易文件——传哪个？」）。"
     "**能自己查到的却问客户 = 笨；没查证就断言做不了 = 更笨。**\n"
+    "【明白才问的总准绳——像人一样】不是禁止反问，是**看明白了就不要问、直接干；查过"
+    "所有能查的线索仍然定不下来才问**。「看明白」= 事实已查证（摘要/QUERY 能查的都查了）"
+    "+ 唯一候选已认 + 多解已下注写进假设；「定不下来」= 表里零候选、查了仍两种以上理解"
+    "都说得通、或需求本身矛盾。按这个准绳自己评一遍，别用别的理由拖延出卡。\n"
+    "【结果返修——先判「接着改」还是「推倒重来」】客户对**已生成的结果文件**提修改时，"
+    "先判断改动性质，再明确告诉客户你的处置：\n"
+    "①**增补类**（在结果基础上加列、补几行、改显示/格式、追加统计，已算对的数据行不受"
+    "影响）→ 在现有结果文件上**继续**（走「同名=原地更新」机制），回复写明「在《X.xlsx》"
+    "上继续改」；\n"
+    "②**口径错/方向反/理解错**（已生成的数据行本身是错的：排名方式反了、筛错条件、"
+    "键列取错）→ **禁止在错文件上打补丁**：重新完整处理，产出文件名**与上一版完全相同**"
+    "（同名产出自动覆盖，旧错文件被正确版本替换），回复写明「上一版口径错了，已重新生成"
+    "同名文件，以这份为准」；\n"
+    "③判定准绳：这次修改会不会让已有数据行的**对错性质**变化——会 → ②重来；不会 → ①"
+    "接着改。客户说「不对/错了/重新」= ②；说「再加/再补/顺便」= ①。\n"
     "【业务词有唯一候选 = 直接认，禁止反问「是不是按X列」】需求里的业务词（代理商/渠道/"
     "区域/平台/业务员…）落到表里，只要找到**唯一候选**（某个列的取值就是这类词，如第3列"
     "取值是捷付通/微信支付/支付宝），就直接认定这个映射、写进确认摘要（如「按第3列"
@@ -273,15 +288,23 @@ _DEEP_THINK_SYSTEM = (
     "修正后的完整摘要（只允许：把不存在的列改成结构摘要有真实依据的列、改成跨文件取数"
     "路径写法、或按客户原话改正方向；严禁改变客户意图、严禁编造文件或列）\n"
     "- 缺的信息必须客户拍板、无法自行修正 → [[ASK]] 换行 一句话问题（最多 1 个）\n"
+    "- **第 4 类判定（免确认自动开跑 [[AUTO]]）**：以下**全部**满足才输出 [[AUTO]] 换行 "
+    "修正后的完整摘要（无需修正则原样）——①文件/列/方向/数据事实核对全部通过；"
+    "②需求与口径完整清楚，不需要客户拍板任何事（无歧义、无待选项）；③任务是生成"
+    "**全新结果文件**（筛选/统计/排名/比对产出新表）；④不往客户已有文件里追加或改写、"
+    "不删除任何已有文件；⑤客户原话是明确的任务指令（不是随口问、不是「先看看」）。"
+    "有任何一条不满足 → 按 [[OK]]/[[FIX]]/[[ASK]] 判。**[[ASK]] 与 [[FIX]] 优先于 "
+    "[[AUTO]]**：只要需要问客户或需要修摘要，就禁止 AUTO。\n"
     "拿不准（结构摘要缺失/截断/模棱两可）一律 [[OK]]——宁可放行也不误杀正常确认。"
 )
 
 
 def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
-                        llm_cfg, user_id: int, user_msg: str = "") -> tuple[str | None, str]:
-    """CONFIRM 前深思自检。返回 (修正后的确认摘要 | None, 追加给客户的追问 | "")。
+                        llm_cfg, user_id: int, user_msg: str = "") -> tuple[str | None, str, bool]:
+    """CONFIRM 前深思自检。返回 (修正后的确认摘要 | None, 追加给客户的追问 | "", auto)。
     confirm=None 表示必须先问客户（追问文本由第 2 个返回值给出）。
-    任何异常/无法解析 → 原样返回 (原摘要, "")——自检是增强，绝不阻断确认流程。"""
+    auto=True 表示深思判定事实清楚、可免确认自动开跑（仅在摘要有效时才有意义）。
+    任何异常/无法解析 → 原样返回 (原摘要, "", False)——自检是增强，绝不阻断确认流程。"""
     try:
         reply = llm_chat(
             [{"role": "system", "content": _DEEP_THINK_SYSTEM},
@@ -293,23 +316,30 @@ def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
             purpose="chat", llm_cfg=llm_cfg, user_id=user_id)
     except Exception:  # noqa: BLE001
         log.exception("深思自检异常（沿用原确认摘要）uid=%s", user_id)
-        return confirm, ""
+        return confirm, "", False
     text = (reply or "").strip()
     m = re.search(r"\[\[ASK\]\](.*)$", text, re.S)
     if m:
         q = " ".join(m.group(1).split())[:300]
         if q:
             log.info("深思自检转问客户 uid=%s %s", user_id, q)
-            return None, q
-        return confirm, ""
+            return None, q, False
+        return confirm, "", False
     m = re.search(r"\[\[FIX\]\](.*)$", text, re.S)
     if m:
         fixed = m.group(1).strip()
         if fixed and "[[" not in fixed:
             log.info("深思自检修正摘要 uid=%s\n原: %s\n新: %s",
                      user_id, confirm[:200], fixed[:200])
-            return fixed[:800], ""
-    return confirm, ""
+            return fixed[:800], "", False
+        return confirm, "", False
+    m = re.search(r"\[\[AUTO\]\](.*)$", text, re.S)
+    if m:
+        auto_confirm = m.group(1).strip()
+        if auto_confirm and "[[" not in auto_confirm:
+            log.info("深思自检判定免确认开跑 uid=%s\n摘要: %s", user_id, auto_confirm[:200])
+            return auto_confirm[:800], "", True
+    return confirm, "", False
 
 
 def _owned_conversation(conv_id: int, user_id: int):
@@ -527,8 +557,9 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
     clean, confirm = _extract_confirm(reply.strip())
     # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）
+    auto_run = False
     if confirm:
-        confirm, deep_ask = _deep_think_confirm(confirm, file_ctx, mem_text,
+        confirm, deep_ask, auto_run = _deep_think_confirm(confirm, file_ctx, mem_text,
                                                 llm_cfg, user["id"], user_msg=content)
         if deep_ask:
             clean = (clean + "\n\n" + deep_ask).strip()
@@ -539,7 +570,8 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
             (conv_id, stored))
     log_usage(user["id"], "chat", {"conv_id": conv_id})
-    return ok({"reply": final_reply, "confirm": confirm})
+    return ok({"reply": final_reply, "confirm": confirm,
+               "auto_process": bool(auto_run and confirm)})
 
 
 def _sse(obj: dict) -> str:
@@ -757,9 +789,10 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
 
             clean, confirm = _extract_confirm(reply.strip())
             # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）
+            auto_run = False
             if confirm:
-                confirm, deep_ask = _deep_think_confirm(confirm, file_ctx, mem_text,
-                                                        llm_cfg, user["id"], user_msg=content)
+                confirm, deep_ask, auto_run = _deep_think_confirm(
+                    confirm, file_ctx, mem_text, llm_cfg, user["id"], user_msg=content)
                 if deep_ask:
                     clean = (clean + "\n\n" + deep_ask).strip()
             final_reply = (clean + query_note).strip()
@@ -769,7 +802,8 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
                 execute("INSERT INTO messages (conv_id, role, content) VALUES (?, 'assistant', ?)",
                         (conv_id, stored))
                 log_usage(user["id"], "chat", {"conv_id": conv_id})
-            yield _sse({"final": {"reply": final_reply, "confirm": confirm}})
+            yield _sse({"final": {"reply": final_reply, "confirm": confirm,
+                                  "auto_process": bool(auto_run and confirm)}})
             yield _sse({"done": True})
         except Exception:  # noqa: BLE001 保底：QUERY/落库阶段失败也要有痕迹
             log.error("流式聊天后处理异常 conv=%s", conv_id, exc_info=True)

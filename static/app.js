@@ -463,7 +463,7 @@ async function postChatStream(convId, content, onDelta, opts) {
   const reader = resp.body.getReader();
   const dec = new TextDecoder();
   let buf = "";
-  let reply = null, confirm = null, errored = null;
+  let reply = null, confirm = null, errored = null, autoProc = false;
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -477,7 +477,7 @@ async function postChatStream(convId, content, onDelta, opts) {
       let obj = null;
       try { obj = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
       if (obj && typeof obj.delta === "string") onDelta(obj.delta);
-      else if (obj && obj.final) { reply = obj.final.reply; confirm = obj.final.confirm; }
+      else if (obj && obj.final) { reply = obj.final.reply; confirm = obj.final.confirm; autoProc = !!obj.final.auto_process; }
       else if (obj && obj.error) errored = obj.error;
     }
   }
@@ -487,7 +487,7 @@ async function postChatStream(convId, content, onDelta, opts) {
     throw err;
   }
   if (reply == null) throw new Error("连接中断，回复不完整，请重试");
-  return { reply, confirm };
+  return { reply, confirm, auto_process: autoProc };
 }
 
 async function sendChat() {
@@ -530,7 +530,14 @@ async function sendChat() {
     });
     thinking.remove();
     addBubble("assistant", data.reply);
-    if (data.confirm) addConfirmCard(data.confirm);  // AI 判定需求明确 → 弹确认卡
+    if (data.confirm) {
+      const card = addConfirmCard(data.confirm);  // AI 判定需求明确 → 弹确认卡
+      if (data.auto_process && card) {
+        // 深思判定事实清楚 → 自动开始处理（800ms 内仍可点取消）
+        card.querySelector(".confirm-title").textContent = "✅ 需求明确，自动开始处理（如需调整请点取消）";
+        setTimeout(() => { if (card.isConnected) runProcess(card.querySelector(".confirm-text").value.trim(), card); }, 800);
+      }
+    }
     else if (confirmWord && uploadedFileIds().length && !document.querySelector(".confirm-card")) {
       // 客户已在聊天里同意（“是”等）→ 弹出确认框继续（AI 没给现成摘要时用聊天原话做需求）
       const instr = fallbackInstruction();
