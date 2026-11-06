@@ -524,17 +524,16 @@ textarea:focus {
   #brand-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .topbar-right .btn { padding: 6px 10px; font-size: 13px; white-space: nowrap; }
 
-  /* 导航条紧凑；会话标签换行铺开（手机端不用横向滑动条——滑不动、看不全、难点） */
-  .tabs { padding: 6px 8px 0; flex-wrap: wrap; }
+  /* 导航条紧凑，会话标签横滑不换行撑爆（客户反馈换行铺开不好看，改回横滑条） */
+  .tabs { padding: 6px 8px 0; }
   .tab { padding: 8px 10px; font-size: 13px; }
-  .session-tabs { flex-wrap: wrap; overflow-x: visible; row-gap: 4px; }
   #btn-new-conv { padding: 8px 10px; }
   main { padding: 10px; }
   .footer { padding: 10px; font-size: 11px; }
 
   /* 聊天区占满整屏（dvh 随浏览器地址栏动态收高，避免底栏被挡）。
      顶部占位 = 顶栏+横幅+导航条+页脚实测高度（JS 写入 --view-offset）：
-     导航条会因会话标签换行、顶栏折行而变高，写死像素会把页脚顶出视口 */
+     顶栏折行仍会变高，写死像素会把页脚顶出视口 */
   #view-chat {
     height: calc(100vh - 156px);
     height: calc(100dvh - var(--view-offset, 156px));
