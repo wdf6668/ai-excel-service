@@ -321,7 +321,15 @@ def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
     """CONFIRM 前深思自检。返回 (修正后的确认摘要 | None, 追加给客户的追问 | "", auto)。
     confirm=None 表示必须先问客户（追问文本由第 2 个返回值给出）。
     auto=True 表示深思判定事实清楚、可免确认自动开跑（仅在摘要有效时才有意义）。
-    任何异常/无法解析 → 原样返回 (原摘要, "", False)——自检是增强，绝不阻断确认流程。"""
+    任何异常/无法解析 → 原样返回 (原摘要, "", False)——自检是增强，绝不阻断确认流程。
+    30 秒超时：正常深思 10~15s；供应商抖动曾把单次 LLM 调用拖到 105.8s——深思宁可少核对
+    一轮（超时原样放行），也不让客户干等卡死。"""
+    # 深思专用短超时（dataclass 配置替换；非 dataclass 配置原样，不阻断）
+    try:
+        from dataclasses import replace as _dc_replace
+        llm_cfg = _dc_replace(llm_cfg, timeout=30)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         reply = llm_chat(
             [{"role": "system", "content": _DEEP_THINK_SYSTEM},
@@ -544,6 +552,9 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     # 注入真实日期供「今天/明天」换算（只进 LLM 消息，不落库不显示给客户；
     # 线上事故：账本「今天」被模型编成半年前的日期，整条链照错执行）
     content_llm = f"【系统时间：今天是 {datetime.now().strftime('%Y-%m-%d')}】\n" + content
+    if payload.get("voice"):
+        # 语音来源标记：ASR 同音错字常态，强化后端容错规则的针对性（不落库）
+        content_llm = "（本条来自语音识别，文字可能有同音错字，请先按上下文纠正成规范文字再理解）\n" + content_llm
     base_messages = ([{"role": "system",
                        "content": CHAT_SYSTEM_PROMPT + file_ctx + mem_text}]
                      + history + [{"role": "user", "content": content_llm}])
@@ -753,6 +764,8 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
         system_text += VOICE_CALL_PROMPT
     # 注入真实日期供「今天/明天」换算（只进 LLM 消息，不落库不显示给客户）
     content_llm = f"【系统时间：今天是 {datetime.now().strftime('%Y-%m-%d')}】\n" + content
+    if payload.get("voice"):
+        content_llm = "（本条来自语音识别，文字可能有同音错字，请先按上下文纠正成规范文字再理解）\n" + content_llm
     base_messages = ([{"role": "system", "content": system_text}]
                      + history + [{"role": "user", "content": content_llm}])
 

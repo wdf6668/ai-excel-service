@@ -434,6 +434,7 @@ async function postChatStream(convId, content, onDelta, opts) {
   const signal = opts && opts.signal;
   const body = { content };
   if (opts && opts.mode) body.mode = opts.mode;
+  if (opts && opts.voice) body.voice = true;  // 语音来源标记（后端对文本做同音字纠正引导）
   const fallbackOld = () =>
     api(`/api/conversations/${convId}/messages`, { method: "POST", body, signal });
   let resp;
@@ -513,6 +514,8 @@ async function sendChat() {
   $("chat-send").disabled = true;
   // 需求确认信号：用户回复“是/可以/开始…”这类明确同意的短语 → 回复到达后弹出需求确认框
   const confirmWord = /^\s*(是|是的|好的?|可以|确认|确认开始|开始|开始吧|开始处理|可以开始|直接开始|没问题|行)[!！。.~～\s]*$/.test(content);
+  const wasVoice = voice.pendingSend;  // 本条是否语音识别来的（传给后端做同音字纠正引导）
+  voice.pendingSend = false;
   const thinking = addBubble("assistant", "思考中…");
   thinking.classList.add("thinking");
   const bub = thinking.querySelector(".bubble");
@@ -527,7 +530,7 @@ async function sendChat() {
       }
       bub.innerHTML = renderMarkdown(stripMarkers(streamText));
       scrollChat();
-    });
+    }, { voice: wasVoice });
     thinking.remove();
     addBubble("assistant", data.reply);
     if (data.confirm) {
@@ -1864,6 +1867,7 @@ async function onRecStopped(rec) {
     }
     ta.value = prev ? (prev.replace(/[，,。\s]+$/, "") + "，" + text) : text;
     autoGrow();
+    voice.pendingSend = true;  // 标记本条来自语音识别（后端按同音错字容错处理）
     sendChat();  // 识别完成 → 自动发送（说话 → 出字 → 发出去）
   } catch (err) {
     ta.value = prev;

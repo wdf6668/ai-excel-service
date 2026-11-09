@@ -97,11 +97,12 @@ def _get_model():
         t0 = time.time()
         try:
             # 优先本地缓存（模型已随首次识别/部署下载好，零网络、零外部依赖）
-            _model = WhisperModel("base", device="cpu", compute_type="int8",
+            # small（约466MB int8）：中文识别比 base 准；int8+beam1+VAD 保速度
+            _model = WhisperModel("small", device="cpu", compute_type="int8",
                                   cpu_threads=2, local_files_only=True)
         except Exception:  # noqa: BLE001 缓存缺失（全新环境）→ 走 hf-mirror 下载
             log.warning("STT 本地模型缓存不可用，改走镜像在线下载", exc_info=True)
-            _model = WhisperModel("base", device="cpu", compute_type="int8",
+            _model = WhisperModel("small", device="cpu", compute_type="int8",
                                   cpu_threads=2)
         log.info("STT 模型加载完成 %.1fs", time.time() - t0)
     _model_touched = time.time()

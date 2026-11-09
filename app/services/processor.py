@@ -1007,8 +1007,31 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             p_feedback = f"上一次勘察代码执行报错：\n{p_err}"
         return p_text, p_questions
 
+    # 追加类快车道：CONFIRM 系统格式「往《X》（FILE_N_PATH，原地更新同名文件）追加一行…」
+    # 已经过聊天确认+深思自检，跳过勘察与对账两次 LLM——记账类管线从「勘察+计算+校验+对账」
+    # 四跳降到「计算+校验」两跳（线上 conv61 实测痛点：记一笔等 2.5 分钟）
+    quick_append = bool(re.match(
+        r"往《.+》（FILE_\d+_PATH，原地更新同名文件）", instruction.strip()))
     try:
-        probe_text, probe_questions = _do_probe(instruction)
+        if quick_append:
+            # 结构摘要预填表头口径（零 LLM，防「表头算不算数据」两头打架）：
+            # 首测快车道跳勘察后，代码把表头行数成数据行、校验按摘要判 1 数据行，
+            # 3 轮修复全耗在口径上（210s + 疑点交付）——把结构摘要的表头判定直接
+            # 以勘察结论样式喂给计算/校验两轮，口径一次统一。
+            _ht_line = ""
+            for _ln in str(files_info[0].get("text") or "").splitlines():
+                if "表头判定" in _ln:
+                    _ht_line = _ln.strip()
+                    break
+            probe_text = ("【表头口径（系统按结构摘要预填，追加快车道免实勘）】"
+                          + (_ht_line + "；" if _ht_line else "")
+                          + "print 摘要里「更新前N行」必须只数数据行（不含表头），"
+                            "与表头判定一致。")
+            probe_questions = ""
+            log.info("快车道(追加)跳过勘察 uid=%s", user_id)
+        else:
+            probe_text, probe_questions = _do_probe(instruction)
+            log.info("勘察轮完成 uid=%s 结论=%s", user_id, str(probe_text or "")[:100])
     except Exception:  # noqa: BLE001 - 勘察异常绝不阻断任务
         log.exception("勘察轮异常（已忽略，按摘要直接计算）uid=%s", user_id)
         probe_text, probe_questions = "", ""
@@ -1210,7 +1233,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             recon_done_fix = False
             recon_passed = False
             r_reason = ""
-            for r_attempt in (() if create_mode else (1, 2, 3)):
+            for r_attempt in (() if (create_mode or quick_append) else (1, 2, 3)):
                 # r49：新建模式没有源数据可对账，空循环直接跳过（不生成对账脚本）
                 # 生成对账脚本（结论/执行反馈带生成重试，最多 2 次生成机会）
                 r_code = None
@@ -1403,6 +1426,15 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
         (r.get("original_name") or "").casefold(): r
         for r in rows if r.get("kind") == "output" and r.get("original_name")
     }
+    # r61 补 4c 缺口：CONFIRM 明确标注「（FILE_N_PATH，原地更新同名文件）」的追加/修改类
+    # 指令（系统格式，语义=客户点名往这个文件里记东西）→ 客户上传的 kind=input 文件
+    # 同样原地更新（覆盖前留 .bak）。只认系统 CONFIRM 标记：筛选/生成类产出名意外撞上
+    # 输入名仍走副本，绝不覆盖客户原件。
+    if "（FILE_" in instruction and "原地更新同名文件" in instruction:
+        replace_targets.update({
+            (r.get("original_name") or "").casefold(): r
+            for r in rows if r.get("kind") == "input" and r.get("original_name")
+        })
     outputs: list[dict] = []
 
     for i, p in enumerate(produced, 1):
