@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import threading
+from datetime import datetime
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -114,6 +115,8 @@ CHAT_SYSTEM_PROMPT = (
     "键列取错）→ **禁止在错文件上打补丁**：重新完整处理，产出文件名**与上一版完全相同**"
     "（同名产出自动覆盖，旧错文件被正确版本替换），回复写明「上一版口径错了，已重新生成"
     "同名文件，以这份为准」；\n"
+    "日期核对：客户消息首行注入了【系统时间：今天是 YYYY-MM-DD】——摘要里凡涉及「今天/"
+    "明天/昨天」的日期，必须按它换算，与之矛盾（模型编造的日期）→ [[FIX]] 改正；\n"
     "③判定准绳：这次修改会不会让已有数据行的**对错性质**变化——会 → ②重来；不会 → ①"
     "接着改。客户说「不对/错了/重新」= ②；说「再加/再补/顺便」= ①。\n"
     "【业务词有唯一候选 = 直接认，禁止反问「是不是按X列」】需求里的业务词（代理商/渠道/"
@@ -167,6 +170,17 @@ CHAT_SYSTEM_PROMPT = (
     "输出面向普通用户的简洁中文结论，禁止 print 整个表格、df.info()、repr 等技术性内容；"
     "标记块之外的文字照常回答。"
     "如果是要生成或加工文件（产出新表格），不要用 QUERY，走上面的 CONFIRM 确认流程。\n"
+    "【结果话术——没执行不许说已执行（事故级）】处理真正完成、系统回填结果之前，你的回复"
+    "**禁止出现任何执行结果话术**：「✅已更新 / 已生成 / 已改好 / 已记好 / 已保存 / 文件里"
+    "已经有」一律不许写——你只能说方案、澄清或输出 [[CONFIRM]] 卡（「确认后我会…」）；"
+    "执行结果由系统在处理完成后自动回填，永远不该由你编造。线上已发生：聊天里写「✅已更新」"
+    "但文件根本没动，客户当场发现两次并质问「你能不能诚实一点」——这类假成功是信任事故。"
+    "确认卡正文之前的任何一段文字同样禁止带结果话术。\n"
+    "【语音输入容错——替客户把听错的字纠正过来】客户消息大量来自语音识别，**同音/近音错字"
+    "是常态**（记仗=记账、乱计=乱记、赛=xlsx、日治=日志、这一招=这一条、刷进去=算进去、"
+    "进项=收入）：一律**按上下文语义自动纠正后再理解**，禁止因错字反问无关问题、禁止顺着"
+    "错字跑偏。金额/日期/数量这类关键信息疑似听错时，按最可能的意思理解并在回复里写明"
+    "「按X理解」（例：「花27」→ 按27元理解）；只有理解存在实质歧义时才问一句。\n"
     "【建文件与记东西】用户要新建表格（清单/台账/记录本/备忘表），或要往已有表格里"
     "追加、修改记录（「记一下…」「加一行…」「记到X里」）时，同样走 CONFIRM 确认流程，"
     "且摘要必须写明目标文件的**完整原名（含 .xlsx 扩展名）**：新建写「新建《X.xlsx》，"
@@ -291,8 +305,11 @@ _DEEP_THINK_SYSTEM = (
     "- **第 4 类判定（免确认自动开跑 [[AUTO]]）**：以下**全部**满足才输出 [[AUTO]] 换行 "
     "修正后的完整摘要（无需修正则原样）——①文件/列/方向/数据事实核对全部通过；"
     "②需求与口径完整清楚，不需要客户拍板任何事（无歧义、无待选项）；③任务是生成"
-    "**全新结果文件**（筛选/统计/排名/比对产出新表）；④不往客户已有文件里追加或改写、"
-    "不删除任何已有文件；⑤客户原话是明确的任务指令（不是随口问、不是「先看看」）。"
+    "**全新结果文件**（筛选/统计/排名/比对产出新表），或往已有文件做**低危增改**"
+    "（追加行、加列、改单元格值/口径值、改表头列名——客户明确要记东西/记账尤其应放行，"
+    "客户说过「直接记不用确认」更必须放行）；④**不删除、不清空任何已有数据**"
+    "（清空整表、批量删行、删 sheet、覆盖丢弃已有内容这类不可逆操作才禁止 AUTO）；"
+    "⑤客户原话是明确的任务指令（不是随口问、不是「先看看」）。"
     "有任何一条不满足 → 按 [[OK]]/[[FIX]]/[[ASK]] 判。**[[ASK]] 与 [[FIX]] 优先于 "
     "[[AUTO]]**：只要需要问客户或需要修摘要，就禁止 AUTO。\n"
     "拿不准（结构摘要缺失/截断/模棱两可）一律 [[OK]]——宁可放行也不误杀正常确认。"
@@ -524,9 +541,12 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     file_ctx, file_paths = _conv_file_context(conv_id)
     mem_text = memory_block(user["id"])  # 长期记忆（空=不注入，零变化；永不抛异常）
 
+    # 注入真实日期供「今天/明天」换算（只进 LLM 消息，不落库不显示给客户；
+    # 线上事故：账本「今天」被模型编成半年前的日期，整条链照错执行）
+    content_llm = f"【系统时间：今天是 {datetime.now().strftime('%Y-%m-%d')}】\n" + content
     base_messages = ([{"role": "system",
                        "content": CHAT_SYSTEM_PROMPT + file_ctx + mem_text}]
-                     + history + [{"role": "user", "content": content}])
+                     + history + [{"role": "user", "content": content_llm}])
     try:
         reply = llm_chat(
             base_messages,
@@ -560,7 +580,7 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     auto_run = False
     if confirm:
         confirm, deep_ask, auto_run = _deep_think_confirm(confirm, file_ctx, mem_text,
-                                                llm_cfg, user["id"], user_msg=content)
+                                                llm_cfg, user["id"], user_msg=content_llm)
         if deep_ask:
             clean = (clean + "\n\n" + deep_ask).strip()
     final_reply = (clean + query_note).strip()
@@ -731,8 +751,10 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
     system_text = CHAT_SYSTEM_PROMPT + file_ctx + mem_text
     if mode == "voice_call":
         system_text += VOICE_CALL_PROMPT
+    # 注入真实日期供「今天/明天」换算（只进 LLM 消息，不落库不显示给客户）
+    content_llm = f"【系统时间：今天是 {datetime.now().strftime('%Y-%m-%d')}】\n" + content
     base_messages = ([{"role": "system", "content": system_text}]
-                     + history + [{"role": "user", "content": content}])
+                     + history + [{"role": "user", "content": content_llm}])
 
     # 打断保底状态：客户端中途断开（语音打断/关页）时把已生成的部分回复落库，
     # 避免「用户消息在、AI 回复整段消失」的历史断档。done=True = 已有一方接管落库。
@@ -792,7 +814,7 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
             auto_run = False
             if confirm:
                 confirm, deep_ask, auto_run = _deep_think_confirm(
-                    confirm, file_ctx, mem_text, llm_cfg, user["id"], user_msg=content)
+                    confirm, file_ctx, mem_text, llm_cfg, user["id"], user_msg=content_llm)
                 if deep_ask:
                     clean = (clean + "\n\n" + deep_ask).strip()
             final_reply = (clean + query_note).strip()
