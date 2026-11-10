@@ -16,7 +16,7 @@ from ..db import execute, query_all, query_one
 from ..helpers import fail, ok
 from ..services.code_extract import extract_python_code
 from ..services.llm_client import LLMError, llm_chat, llm_chat_stream, resolve_user_llm
-from ..services.processor import query_excel_data
+from ..services.processor import _is_quick_append, query_excel_data
 from ..services.memory import add_entries, forget_entries, memory_block
 from ..usage import log_usage
 
@@ -316,6 +316,18 @@ _DEEP_THINK_SYSTEM = (
 )
 
 
+def _quick_auto(confirm: str | None) -> bool:
+    """记账/追加类低危卡的程序性兜底放行：深思没提出问题（正常 [[OK]] 或超时
+    fail-open）就自动开跑。线上实锤：两次深思都超时 → auto=False → 客户记一笔账
+    还要手动点确认（用户：「记个账还不会自动完成」）。此类 CONFIRM 是客户点名往
+    已有文件记东西（系统规定的「往《X》」句式）、无删除清空——处理管线仍有校验轮
+    +同名覆盖前 .bak 双兜底，风险可控。深思提出过 [[ASK]]/[[FIX]] 的照旧出卡：
+    改过的、待拍板的摘要必须让客户看一眼。"""
+    s = (confirm or "").strip()
+    return bool(_is_quick_append(s)) and not re.search(
+        r"删除|清空|去掉|移除|覆盖|丢弃", s[:80])
+
+
 def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
                         llm_cfg, user_id: int, user_msg: str = "") -> tuple[str | None, str, bool]:
     """CONFIRM 前深思自检。返回 (修正后的确认摘要 | None, 追加给客户的追问 | "", auto)。
@@ -338,9 +350,12 @@ def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
               + memory_text
               + ("\n【客户最新原话】\n" + user_msg[:1500] if user_msg else "")
               + "\n【待自检的需求确认摘要】\n" + confirm}],
-            purpose="chat", llm_cfg=llm_cfg, user_id=user_id)
+            purpose="chat", llm_cfg=llm_cfg, user_id=user_id, attempts=1)  # r62：超时即放行，不重试白等
     except Exception:  # noqa: BLE001
         log.exception("深思自检异常（沿用原确认摘要）uid=%s", user_id)
+        if _quick_auto(confirm):  # r63：记账类超时也放行自动开跑（原来置 False 卡手动确认）
+            log.info("深思超时但记账类低危，兜底自动开跑 uid=%s", user_id)
+            return confirm, "", True
         return confirm, "", False
     text = (reply or "").strip()
     m = re.search(r"\[\[ASK\]\](.*)$", text, re.S)
@@ -364,6 +379,13 @@ def _deep_think_confirm(confirm: str, file_ctx: str, memory_text: str,
         if auto_confirm and "[[" not in auto_confirm:
             log.info("深思自检判定免确认开跑 uid=%s\n摘要: %s", user_id, auto_confirm[:200])
             return auto_confirm[:800], "", True
+        return confirm, "", False  # [[OK]]：深思核对过没意见
+    # r63：记账/追加类低危卡，深思没提出 ASK/FIX 就程序性放行（LLM 对 [[AUTO]] 第4类
+    # 五条件判定偏保守、常给 [[OK]]，加上超时 fail-open——两条路都让记账卡在手动确认上）
+    if _quick_auto(confirm):
+        log.info("记账类低危卡深思未提问题，兜底自动开跑 uid=%s 摘要=%s",
+                 user_id, confirm[:120])
+        return confirm, "", True
     return confirm, "", False
 
 

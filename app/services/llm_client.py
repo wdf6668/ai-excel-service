@@ -136,11 +136,13 @@ def _record_tokens(user_id: int | None, usage) -> int:
 
 
 def llm_chat(messages: list[dict], purpose: str = "chat", llm_cfg: LLMConfig | None = None,
-             user_id: int | None = None) -> str:
+             user_id: int | None = None, attempts: int = 2) -> str:
     """调用 LLM 返回纯文本。purpose=code 时 file 模式返回脚本内容。
 
     llm_cfg=按用户解析出的独立配置（resolve_user_llm）；缺省回落全局配置。
     user_id=调用者（用于 TOKEN 计数与限额：管理员豁免，普通用户用满自动停）。
+    attempts=总尝试次数（默认 2=首次+1 次瞬时重试）；attempts=1 表示超时即止不重试
+    ——深思等 fail-open 场景用：宁可少核对一轮直接放行，也不让客户为重试白等 30s。
     """
     cfg = llm_cfg or get_config().llm
 
@@ -183,7 +185,7 @@ def llm_chat(messages: list[dict], purpose: str = "chat", llm_cfg: LLMConfig | N
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
 
     last_err: str = ""
-    for attempt in range(2):  # 首次 + 一次瞬时错误重试
+    for attempt in range(max(attempts, 1)):  # 默认首次+一次瞬时错误重试；attempts=1 即超时即止
         try:
             resp = httpx.post(url, json=payload, headers=headers, timeout=cfg.timeout)
             # 408/429/499/5xx = 瞬时故障可重试；其余 4xx（如 key 无效）重试无意义

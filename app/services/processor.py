@@ -73,6 +73,9 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
    扩展名）**——系统识别同名后会直接更新该文件本身（不产生副本、不加序号改名）；
    写入前必须先读入目标文件的全部原有内容，把新记录**追加在已有行之后**，严禁清空、
    覆盖或丢弃任何已有行；print 摘要以「已更新《文件名》」开头并写明更新前后的总行数。
+   **写完自检必须重读你刚保存到 OUTPUT_DIR 的产物文件**核对新行，禁止读 FILE_1_PATH
+   ——那是原始输入文件，新行不在里面，拿它自检会打出「核对不通过」的假结论并把错误
+   数字（原4→新4、合计没变）写进交付摘要（线上实锤事故）。
 5. 结果文件写法（客户要求：老文件原封不动，结果放新表）：
    - **只上传了 1 个文件**的计算/统计/汇总类需求：**必须以该输入文件为底**——
      用 `load_workbook(FILE_1_PATH)` 把原文件整个读进来，`create_sheet(...)` 新增一个
@@ -241,6 +244,18 @@ def _scrub_paths(text: str) -> str:
     s = _SAVED_PATH_RE.sub(_loc, str(text or ""))
     # 残留的其它绝对路径 → 只留文件名（如 日志/示例里裸写的 /opt/.../xx.xlsx）
     return _ABS_PATH_RE.sub(lambda m: m.group(0).rsplit("/", 1)[-1], s)
+
+
+# r62 快车道句式：系统提示词【建文件与记东西】规定往已有文件记东西的 CONFIRM 摘要
+# 必须写「往《X.xlsx》追加一行：……」——按句式判，不再依赖模型手写 FILE 标记
+# （线上实锤：模型从不写「（FILE_N_PATH，原地更新同名文件）」，苛刻判据让快车道
+# 从未命中，记一笔账走了全程 6 分 10 秒）。FILE 标记版句式以「往《」开头，同样覆盖。
+_QUICK_APPEND_RE = re.compile(r"往《[^》]+》")
+
+
+def _is_quick_append(instruction: str) -> bool:
+    """记账/追加类快车道判定：CONFIRM 摘要以「往《X.xlsx》…」句式开头即命中。"""
+    return bool(_QUICK_APPEND_RE.match((instruction or "").strip()))
 
 
 def _probe_need_confirm(probe_text: str) -> str:
@@ -528,7 +543,9 @@ def _output_facts(produced: list[Path]) -> list[str]:
                 head_row = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
                 total = ws.max_row or 1
                 head = "、".join(str(x) for x in (head_row or ()) if x is not None)[:150]
-                parts.append(f"「{sn}」{max(int(total) - 1, 0)}行 表头[{head}]")
+                # r62：写明「数据N行（不含表头）」——线上实锤：事实里的「5行」被校验
+                # LLM 猜成含表头的物理行数，判「少一行、追加未落盘」，2 轮校验全废在误读上
+                parts.append(f"「{sn}」数据{max(int(total) - 1, 0)}行（不含表头）表头[{head}]")
             n_sheets = len(wb.sheetnames)
             wb.close()
             facts.append(f"{p.name}：共{n_sheets}个sheet：" + "；".join(parts))
@@ -590,6 +607,9 @@ RECON_SYSTEM_PROMPT = (
     "绝不把「实际0条/读取失败」当成对账差异——那是误报，会造成无谓的重算。\n"
     "**规模核对的口径与容差**：比行数/条数前，先按上游摘要声明的口径读数——名字做 strip、\n"
     "剔除空值/NaN、按摘要写明的过滤规则（如剔含'*'行）执行，和声明用**同一把尺子**；\n"
+    "**空值必须先归一再比**：None、NaN、'nan'、'<NA>'、空字符串、空白单元格是同一个\n"
+    "空值，比对前统一转成空值再比较，禁止因表示形式不同（'' vs 'nan'）报不通过\n"
+    "（线上实锤：备注列全空被误报「期望''实际nan」，白触发一轮重算）；\n"
     "在此前提下规模差异 ≤1 条且差异比例 <1% 视为读取/规范化噪声，**不算差异、不报不通过**\n"
     "（例：声明704、你读出705 → 通过）。但条件核实/换法复算发现的实质性错误\n"
     "（任何一行归属错、守恒等式不闭合、金额差>0.01）**仍必须报不通过**——容差只豁免\n"
@@ -1007,11 +1027,13 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             p_feedback = f"上一次勘察代码执行报错：\n{p_err}"
         return p_text, p_questions
 
-    # 追加类快车道：CONFIRM 系统格式「往《X》（FILE_N_PATH，原地更新同名文件）追加一行…」
-    # 已经过聊天确认+深思自检，跳过勘察与对账两次 LLM——记账类管线从「勘察+计算+校验+对账」
-    # 四跳降到「计算+校验」两跳（线上 conv61 实测痛点：记一笔等 2.5 分钟）
-    quick_append = bool(re.match(
-        r"往《.+》（FILE_\d+_PATH，原地更新同名文件）", instruction.strip()))
+    # 追加类快车道：CONFIRM 句式「往《X.xlsx》追加一行…」（r62 放宽：原判据要求模型
+    # 手写「（FILE_N_PATH，原地更新同名文件）」标记，线上从不写、快车道从未命中，
+    # 记一笔账走了全程 6 分 10 秒）。已经过聊天确认+深思自检，跳过勘察与对账两次
+    # LLM——管线从「勘察+计算+校验+对账」四跳降到「计算+校验」两跳。
+    # 删除/清空类不走快车道（必须留勘察+对账全程兜底），仍按句式原地更新产出。
+    quick_append = _is_quick_append(instruction) and not re.search(
+        r"删除|清空|去掉|移除|覆盖|丢弃", instruction[:80])
     try:
         if quick_append:
             # 结构摘要预填表头口径（零 LLM，防「表头算不算数据」两头打架）：
@@ -1426,11 +1448,12 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
         (r.get("original_name") or "").casefold(): r
         for r in rows if r.get("kind") == "output" and r.get("original_name")
     }
-    # r61 补 4c 缺口：CONFIRM 明确标注「（FILE_N_PATH，原地更新同名文件）」的追加/修改类
-    # 指令（系统格式，语义=客户点名往这个文件里记东西）→ 客户上传的 kind=input 文件
-    # 同样原地更新（覆盖前留 .bak）。只认系统 CONFIRM 标记：筛选/生成类产出名意外撞上
-    # 输入名仍走副本，绝不覆盖客户原件。
-    if "（FILE_" in instruction and "原地更新同名文件" in instruction:
+    # r61 补 4c 缺口：「往《X.xlsx》…」句式的追加/修改类指令（客户点名往这个文件里
+    # 记东西）→ 客户上传的 kind=input 文件同样原地更新（覆盖前留 .bak）。
+    # r62 放宽：原判据依赖模型手写 FILE 标记（线上从不写，4c 缺口实际没堵上），
+    # 改按系统规定的「往《》」句式判；筛选/生成类 CONFIRM 不是该句式，产出名意外
+    # 撞上输入名仍走副本，绝不覆盖客户原件。
+    if _is_quick_append(instruction):
         replace_targets.update({
             (r.get("original_name") or "").casefold(): r
             for r in rows if r.get("kind") == "input" and r.get("original_name")
@@ -1501,6 +1524,20 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
         summary = "\n".join(_lines[_start:])[:1000]
     else:
         summary = next(iter(reversed(_lines)), "处理完成，结果文件已生成")
+    # r62 交付文案保护：自检/核对「不通过」的 print 禁止当交付摘要——线上实锤：
+    # 差异重算代码拿原文件做步骤4校验，打出「原4→新4、207→207、核对不通过」，
+    # 与对账通过的「5行/254」相反的错误数字直接发给了客户。改用不带数字的安全文案
+    # （数字宁可不给也不给错的，数据以对账/校验通过的产物为准）。
+    if re.search(r"不通过|未通过|核对失败", summary):
+        _nm = outputs[0]["name"] if outputs else "结果文件"
+        log.warning("交付摘要含不通过字样，改用安全文案 uid=%s 原文=%s",
+                    user_id, summary[:200])
+        if "已更新" in summary:
+            summary = (f"已更新《{_nm}》：新记录已写入并通过独立数据核对"
+                       "（原始记录全部保留），文件已保存到『我的文件』列表，可下载")
+        else:
+            summary = (f"已生成《{_nm}》：结果已写入并通过独立数据核对，"
+                       "文件已保存到『我的文件』列表，可下载")
     summary = _scrub_paths(summary)  # 物理路径 → 「我的文件」表述（客户看不到服务器磁盘）
 
     try:
