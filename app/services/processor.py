@@ -122,6 +122,10 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
    （Cannot convert <NA> to Excel）。用 `ws.append()/cell 赋值` 前先转空值：
    `[None if v is None or str(v) == "<NA>" else v for v in row]`，
    或直接用 `df.to_excel(...)`/`df.to_csv(...)`（自动处理缺失值）。NaN 可直接写。
+   **自检比对空值先归一**：openpyxl 重读的空单元格是 None，代码里的常量多是 ''或 NaN，
+   两边直接 `==` 比较必然 False，会把**本来就正确**的空值误报成「核对不通过」而白重算一轮
+   （线上实锤：末行备注本就为空，自检拿 '' == None 判失败，多等近 1 分钟）——比较前两侧
+   统一归一再比：`('' if v is None or str(v) in ('', '<NA>', 'nan', 'NaT') else str(v).strip())`。
    **禁止在摘要里出现任何服务器路径/物理位置**（/opt、/home、盘符、目录层级等客户看不到也访问不到，
    一律不写）；生成结果一律表述为「文件已保存到『我的文件』列表，可下载」+《文件名》，
    输入文件同理只说文件名，不说它存在服务器哪里。
