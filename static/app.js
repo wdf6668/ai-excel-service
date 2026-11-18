@@ -179,6 +179,58 @@ async function initAuth() {
   });
 
   initChangePwd();
+  initPwaInstall();
+}
+
+/* ---------- PWA：站内常驻「添加到桌面」入口（浏览器菜单会藏，站内按钮不藏） ----------
+   平台限制：浏览器隐私策略不允许网页检测桌面是否已有图标，按业界三态处理：
+   ①以桌面图标打开（standalone）或本次会话已装 → 提示「桌面上已经存在」；
+   ②浏览器给出安装通道（beforeinstallprompt）→ 点击弹原生安装，同意后提示「已经添加到桌面」；
+   ③两样都没有（iOS、或浏览器把菜单藏了的场景）→ 弹手动引导，文案先说「桌面已有可直接用」。 */
+let _deferredPrompt = null;
+let _justInstalled = false;
+function initPwaInstall() {
+  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); _deferredPrompt = e; });
+  window.addEventListener("appinstalled", () => {
+    _deferredPrompt = null;
+    if (!_justInstalled) { _justInstalled = true; toast("已经添加到桌面"); }
+  });
+  const btn = $("btn-install");
+  if (!btn) return;
+  btn.addEventListener("click", async () => {
+    const standalone = window.matchMedia("(display-mode: standalone)").matches
+      || window.navigator.standalone === true;
+    if (standalone || _justInstalled) {
+      toast("桌面上已经存在，直接点桌面图标打开即可");
+      return;
+    }
+    if (_deferredPrompt) {
+      try {
+        _deferredPrompt.prompt();
+        const choice = await _deferredPrompt.userChoice;
+        if (choice && choice.outcome === "accepted" && !_justInstalled) {
+          _justInstalled = true;
+          toast("已经添加到桌面");
+        }
+      } catch (e) { showInstallGuide(); }
+      _deferredPrompt = null;
+      return;
+    }
+    showInstallGuide();
+  });
+  $("install-close").addEventListener("click", () => $("install-modal").classList.add("hidden"));
+}
+function showInstallGuide() {
+  const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  $("install-title").textContent = isIOS ? "添加到桌面（iPhone）" : "添加到桌面";
+  $("install-text").innerHTML = isIOS
+    ? "<p>① 桌面上已有「表格助手」图标？直接用即可。</p>"
+      + "<p>② 没有的话：点 Safari 底部中间的 <b>分享</b> 按钮（方框＋向上箭头），"
+      + "下滑找到 <b>添加到主屏幕</b> → 点<b>添加</b>，桌面就会出现图标。</p>"
+    : "<p>① 桌面上已有「表格助手」图标？直接用即可。</p>"
+      + "<p>② 没有的话：点浏览器右上角 <b>⋮ 菜单</b>，找 <b>添加到桌面</b>"
+      + "（有的版本在 ⋮ → 分享 里）→ 确认即可。</p>";
+  $("install-modal").classList.remove("hidden");
 }
 
 /* ---------- 修改我的密码（顶栏入口，管理员与客户同用，需验原密码） ---------- */

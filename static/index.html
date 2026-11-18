@@ -41,6 +41,7 @@
       <span class="user-name" id="user-name"></span>
       <button class="btn ghost" id="btn-voice" title="语音播报开关：开启后 AI 回复会朗读出来">🔇 语音关</button>
       <button class="btn ghost" id="btn-call" title="语音通话：像打电话一样和 AI 实时说话">📞 打电话</button>
+      <button class="btn ghost" id="btn-install" title="把《智能表格助手》添加到手机桌面，下次点桌面图标直接打开">📱 加桌面</button>
       <button class="btn ghost" id="btn-chpwd">修改密码</button>
       <button class="btn ghost" id="btn-logout">退出</button>
     </div>
@@ -154,6 +155,17 @@
   </div>
 </div>
 
+<!-- 添加到桌面：站内常驻入口的引导兜底（浏览器菜单藏不掉站内按钮） -->
+<div id="install-modal" class="modal-mask hidden">
+  <div class="modal-box">
+    <h4 id="install-title">添加到桌面</h4>
+    <div class="muted" id="install-text"></div>
+    <div class="modal-actions">
+      <button class="btn primary" id="install-close" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
 <!-- 修改我的密码弹窗（顶栏「修改密码」，管理员与客户同用） -->
 <div id="chpwd-modal" class="modal-mask hidden">
   <div class="modal-box">
@@ -230,6 +242,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=20261109a"></script>
+<script src="/static/app.js?v=20261118a"></script>
 </body>
 </html>
