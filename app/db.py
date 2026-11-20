@@ -11,7 +11,7 @@ from .config import BASE_DIR
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "app.db"
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS user_memories (
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS idx_mem_user ON user_memories(user_id);
+
+-- v9：处理任务运行状态（客户关掉网页后任务仍在后台跑，重开会话能看到「处理中/已完成」）
+CREATE TABLE IF NOT EXISTS job_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    conv_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'running',  -- running | done | failed
+    instruction TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_job_conv ON job_runs(conv_id);
 """
 
 

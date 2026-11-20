@@ -1039,7 +1039,14 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     quick_append = _is_quick_append(instruction) and not re.search(
         r"删除|清空|去掉|移除|覆盖|丢弃", instruction[:80])
     try:
-        if quick_append:
+        if create_mode:
+            # 无输入文件 = 新建表格：没有表可勘，勘察轮只会白白多烧一跳 LLM（40~60s）
+            probe_text = ("【无输入文件·新建模式（系统免勘察）】没有可读取的数据源，"
+                          "按 SYSTEM_PROMPT 4b 用 openpyxl 新建工作簿，按需求建好表头，"
+                          "print 摘要以「已生成《文件名》」开头。")
+            probe_questions = ""
+            log.info("新建模式跳过勘察 uid=%s", user_id)
+        elif quick_append:
             # 结构摘要预填表头口径（零 LLM，防「表头算不算数据」两头打架）：
             # 首测快车道跳勘察后，代码把表头行数成数据行、校验按摘要判 1 数据行，
             # 3 轮修复全耗在口径上（210s + 疑点交付）——把结构摘要的表头判定直接

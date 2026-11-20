@@ -1,9 +1,10 @@
 """语音端点（voice 纯增量模块，不改动任何既有流程）：
-- POST /api/voice/transcribe：浏览器录音（webm/mp4/ogg 皆可）→ faster-whisper base 服务端识别
+- POST /api/voice/transcribe：浏览器录音（webm/mp4/ogg 皆可）→ faster-whisper small 服务端识别
 - POST /api/voice/speak：文本 → Edge TTS 合成 mp3（失败 503，前端自动切浏览器自带语音）
 
-资源口径（2核2GB 服务器实测）：base/int8 识别 6.6s 中文音频约 1.4s、模型常驻 334MB，
+资源口径（2核2GB 服务器实测）：small/int8 识别 6.6s 中文音频约 1.4s、模型常驻约 466MB，
 空闲 10 分钟自动卸载释放内存；识别用线程锁串行，同一时间只有一个模型实例。
+（medium 约 1.5GB 内存装不下，本地已在 small 到顶；方言需云端 ASR，客户选择不接。）
 """
 from __future__ import annotations
 
@@ -42,8 +43,14 @@ TTS_TIMEOUT = 15                # Edge TTS 合成超时（秒）
 TTS_VOICE = "zh-CN-XiaoxiaoNeural"
 TTS_VOICES = (TTS_VOICE, "zh-CN-YunxiNeural", "zh-CN-YunyangNeural")
 
-# 简体提示词：whisper 不加会输出繁体；顺带把数字引导成阿拉伯数字（实测必加）
-_STT_PROMPT = "以下是普通话的简体中文句子，数字用阿拉伯数字。"
+# 简体提示词：whisper 不加会输出繁体；顺带把数字引导成阿拉伯数字（实测必加）。
+# 行业词表放在同一个句号内——模型复读提示词时会被 _PROMPT_LEAK 整句滤掉；
+# 记账场景的同音字（记仗/乱计/收之）靠这些词把解码往正确词形上拉（零成本提准确率）。
+_STT_PROMPT = (
+    "以下是普通话的简体中文句子，数字用阿拉伯数字，常见词有记账、乱记、账本、收支、"
+    "收入、支出、备注、日期、事项、金额、买菜、打车、缴费、工资、汇总、排名、筛选、"
+    "代理商、客户、交易、表格、Excel。"
+)
 
 # 幻觉过滤：短音频/静音段 whisper 会把 initial_prompt 原样“复读”当识别结果
 # （线上实锤：用户消息落库成「以下是普通话的简体中文句。」→ AI 才回“用普通话交流”）。
@@ -119,6 +126,7 @@ def _recognize(model, audio, vad: bool) -> str:
     segments, _info = model.transcribe(
         audio, language="zh", beam_size=1, vad_filter=vad,
         initial_prompt=_STT_PROMPT,
+        condition_on_previous_text=False,  # 不拿上一段结果续赌：少重复幻觉、也略快
     )
     text = "".join(s.text for s in segments).strip()
     text = _PROMPT_LEAK.sub("", text).strip(" \t。！？，,")

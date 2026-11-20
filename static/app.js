@@ -406,6 +406,7 @@ async function openConversation(id) {
     const lastMsg = data.messages[data.messages.length - 1];
     if (lastMsg && lastMsg.confirm) addConfirmCard(lastMsg.confirm);
     scrollChat();
+    checkJobStatus();  // 上次的处理可能在后台还没跑完 → 显示「处理中/已中断」
   } catch (err) { toast(err.message, true); }
   const files = (await loadFiles()) || [];  // 切到该会话 → 文件列表刷新为该会话的文件
   // 槽位绑定本会话：只预填该会话自己的输入文件（防止文件跨会话串显）。
@@ -1054,8 +1055,8 @@ async function runProcess(instruction, card) {
   state.busy = true;
   $("chat-send").disabled = true;
   const thinking = addBubble("assistant", fileIds.length
-    ? `正在分析 ${fileIds.length} 个文件并计算，请稍候…`
-    : "正在处理，请稍候…");
+    ? `正在分析 ${fileIds.length} 个文件并计算，请稍候…（可以先关掉页面去忙，完成后回来就能看到结果）`
+    : "正在处理，请稍候…（可以先关掉页面去忙，完成后回来就能看到结果）");
   thinking.classList.add("thinking");
 
   // 无会话时先建会话（结果摘要需要落到会话历史）
@@ -1099,9 +1100,16 @@ async function runProcess(instruction, card) {
     toast("处理完成");
   } catch (err) {
     thinking.remove();
-    addBubble("error", "⚠️ " + err.message + (err.detail ? "\n" + tidyDetail(err.detail) : ""));
+    // 页面等待超时（网关 504）不代表任务失败：后端同步任务在线程池里会继续跑完并落库
+    if (/50[24]|timeout|超时/i.test(String(err.message || ""))) {
+      addBubble("assistant", "⏳ 页面等待超时了，但处理还在后台继续。可以先关掉页面去忙，"
+        + "过几分钟回到这个会话就能看到结果（别重复点开始，以免算两遍）。");
+      toast("处理仍在后台继续，稍后回来看结果");
+    } else {
+      addBubble("error", "⚠️ " + err.message + (err.detail ? "\n" + tidyDetail(err.detail) : ""));
+      toast(err.message, true);
+    }
     if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });  // 失败可原卡重试
-    toast(err.message, true);
   } finally {
     state.busy = false;
     $("chat-send").disabled = false;
@@ -1118,7 +1126,29 @@ async function refreshConversation() {
     const lastMsg = data.messages[data.messages.length - 1];
     if (lastMsg && lastMsg.confirm) addConfirmCard(lastMsg.confirm);  // r48：同 openConversation
     scrollChat();
+    checkJobStatus();
   } catch (e) { /* 兜底：刷新失败不影响处理结果展示 */ }
+}
+
+/* 会话最近一次处理任务状态：running → 提示可以关页面；interrupted → 提示重来。
+   done 不额外提示（结果摘要已作为 assistant 消息落库，刷新历史就能看到）。 */
+async function checkJobStatus() {
+  if (!state.convId) return;
+  try {
+    const data = await api(`/api/job/${state.convId}`);
+    const job = data.job;
+    if (!job || document.querySelector(".job-bubble")) return;
+    if (job.status === "running") {
+      const mins = Math.max(1, Math.round(job.minutes || 0));
+      const b = addBubble("assistant", `⏳ 正在处理中（已 ${mins} 分钟）——可以先关掉页面去忙，`
+        + "完成后回到这个会话就能看到结果。");
+      if (b) b.classList.add("job-bubble");
+    } else if (job.status === "interrupted") {
+      const b = addBubble("error", "⚠️ 上次处理中断了（服务重启或等待超时），结果没出来。"
+        + "请重新点一次开始处理。");
+      if (b) b.classList.add("job-bubble");
+    }
+  } catch (e) { /* 状态查询失败不影响正常聊天 */ }
 }
 
 /* ---------- 使用记录（按天） ---------- */

@@ -177,17 +177,60 @@ def process(payload: dict, user: dict = Depends(current_user)):
             execute("UPDATE files SET conv_id = ? WHERE id = ? AND user_id = ?",
                     (int(conv_id), fid, user["id"]))
 
-    result = process_excel_request(
-        user_id=user["id"],
-        file_ids=file_ids,
-        instruction=instruction,
-        conversation_id=int(conv_id) if conv_id else None,
-    )
-    return ok(result) if result.get("ok") else fail(
+    # v9 任务状态：页面关掉后后端仍会把任务跑完（同步端点在线程池执行，客户端断开不取消），
+    # 落这条记录是为了客户重开会话时能看到「处理中/已中断」，而不是一片空白。
+    job_id = execute(
+        "INSERT INTO job_runs (user_id, conv_id, status, instruction) VALUES (?, ?, 'running', ?)",
+        (user["id"], int(conv_id) if conv_id else None, instruction[:500]))
+    try:
+        result = process_excel_request(
+            user_id=user["id"],
+            file_ids=file_ids,
+            instruction=instruction,
+            conversation_id=int(conv_id) if conv_id else None,
+        )
+    except Exception as e:  # noqa: BLE001 状态兜底：异常也不能让任务永远停在 running
+        execute("UPDATE job_runs SET status = 'failed', error = ?, "
+                "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (str(e)[:500], job_id))
+        raise
+
+    if result.get("ok"):
+        execute("UPDATE job_runs SET status = 'done', summary = ?, "
+                "updated_at = datetime('now', 'localtime') WHERE id = ?",
+                (str(result.get("summary") or "")[:1000], job_id))
+        return ok({**result, "job_id": job_id})
+    execute("UPDATE job_runs SET status = 'failed', error = ?, "
+            "updated_at = datetime('now', 'localtime') WHERE id = ?",
+            (str(result.get("error", {}).get("message") or "")[:500], job_id))
+    return fail(
         result.get("error", {}).get("code", "PROCESS_FAILED"),
         result.get("error", {}).get("message", "处理失败"),
         detail=result.get("error", {}).get("detail", ""),
     )
+
+
+@router.get("/job/{conv_id}")
+def job_status(conv_id: int, user: dict = Depends(current_user)):
+    """会话最近一次处理任务的状态（前端重开页面时据此显示「处理中/已中断」）。"""
+    from .chat_routes import _owned_conversation
+
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    row = query_one(
+        "SELECT id, status, instruction, summary, error, started_at, updated_at, "
+        "(julianday('now', 'localtime') - julianday(started_at)) * 1440 AS mins "
+        "FROM job_runs WHERE conv_id = ? AND user_id = ? ORDER BY id DESC LIMIT 1",
+        (conv_id, user["id"]))
+    if row is None:
+        return ok({"job": None})
+    job = dict(row)
+    mins = float(job.pop("mins", 0) or 0)
+    # 运行超 20 分钟还没结束：几乎一定是服务重启/进程被杀，不能一直显示「处理中」
+    if job["status"] == "running" and mins > 20:
+        job["status"] = "interrupted"
+    job["minutes"] = round(mins, 1)
+    return ok({"job": job})
 
 
 @router.get("/files/{file_id}/download")
