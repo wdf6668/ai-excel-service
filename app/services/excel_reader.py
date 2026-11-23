@@ -25,6 +25,54 @@ _FULLWIDTH_NUM = re.compile(r"[０-９]")                # 全角数字
 _THOUSANDS = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")  # 千分位文本
 _INT64_MAX = 2 ** 63 - 1
 _HEADER_SCAN_ROWS = 15   # 表头扫描范围：找第一个「非空单元格 ≥2」的行
+_DATE_HINTS = re.compile(r"日期|时间|date|time|年月日", re.I)  # 列名含这些才自动识别日期
+
+
+def _norm_date_text(v) -> str:
+    """日期文本归一：2026年11月18日 → 2026-11-18，压缩多余空白。"""
+    s = _norm_str(v).replace("年", "-").replace("月", "-").replace("日", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _try_text_dates(values: list, nonempty: list, name: str):
+    """文本日期列强健解析 → datetime 列表；不是「整列都是日期」则返回 None。
+
+    为什么只在列名含日期语义时启用：防止把员工编号/单号这类「20261118」的纯数字
+    文本误转成日期（数据错比算不出更严重）。要求全列 100% 可解析——坏一行就整体
+    不转、保持文本原样，绝不改写认不出的值。
+    支持：2026-11-18 / 2026-11-18 08:00 / 2026/11/18 / 2026.11.18 / 2026年11月18日 /
+    2026-11-18T08:00:00 / 20261118 / 2026-11 等混合格式。
+    """
+    if not name or not _DATE_HINTS.search(str(name)):
+        return None
+    texts = pd.Series([_norm_date_text(v) for v in nonempty], dtype="object")
+    try:
+        dts = pd.to_datetime(texts, errors="coerce", format="mixed")
+    except Exception:  # noqa: BLE001 老版本 pandas 不认 mixed → 交给逐值兜底
+        dts = pd.Series([pd.NaT] * len(texts), dtype="datetime64[ns]")
+    if dts.isna().any():
+        fixed = dts.copy()
+        for i, s in enumerate(texts.tolist()):
+            if not pd.isna(fixed.iloc[i]):
+                continue
+            one = pd.NaT
+            if re.fullmatch(r"\d{8}", s):
+                one = pd.to_datetime(s, format="%Y%m%d", errors="coerce")
+            elif re.fullmatch(r"\d{6}", s):
+                one = pd.to_datetime(s, format="%Y%m", errors="coerce")
+            elif re.fullmatch(r"\d{4}[./-]\d{1,2}[./-]\d{1,2}", s):
+                one = pd.to_datetime(s.replace(".", "-").replace("/", "-"),
+                                     format="%Y-%m-%d", errors="coerce")
+            elif re.fullmatch(r"\d{4}[./-]\d{1,2}", s):
+                one = pd.to_datetime(s.replace(".", "-").replace("/", "-"),
+                                     format="%Y-%m", errors="coerce")
+            if not pd.isna(one):
+                fixed.iloc[i] = one
+        dts = fixed
+    if dts.isna().any():
+        return None  # 有认不出的值 → 整体不转，保持文本原样（安全优先）
+    it = iter(dts.tolist())
+    return [None if _is_blank(v) else next(it) for v in values]
 
 
 def _norm_str(v) -> str:
@@ -53,7 +101,7 @@ def _num_to_str(v) -> str:
     return str(v)
 
 
-def _decide_column(values: list) -> tuple[str, list, list[str]]:
+def _decide_column(values: list, name: str = "") -> tuple[str, list, list[str]]:
     """按一列的非空原始值决策 dtype。返回 (kind, 转换后的列值, 告警)。
 
     kind ∈ int64 / Int64 / float64 / datetime64 / boolean / str
@@ -106,8 +154,13 @@ def _decide_column(values: list) -> tuple[str, list, list[str]]:
                 out.append(datetime(v.year, v.month, v.day))
         return "datetime64", out, warnings
 
-    # 5) 纯文本 → str 保真（trim 后；空串→None 让 Excel 写出空白）
+    # 5) 纯文本 → 列名含日期语义且整列可解析时，统一转 datetime64（模型不必再猜格式）
     if is_str:
+        dt_vals = _try_text_dates(values, nonempty, name)
+        if dt_vals is not None:
+            warnings.append("日期列已自动识别为标准日期（带/不带时分秒、- / . 年月日等混合格式均可，"
+                            "可直接按年/月/日统计）")
+            return "datetime64", dt_vals, warnings
         out = [None if _is_blank(v) else _norm_str(v) for v in values]
         sample = [v for v in out if v]
         if any(_FULLWIDTH_NUM.search(str(v)) for v in sample):
@@ -340,7 +393,7 @@ def load_sheet(path, sheet=None, header_row=None) -> tuple[pd.DataFrame, dict]:
         columns_meta, col_values = [], {}
         for j, name in enumerate(names):
             raw_col = [row[j] if j < len(row) else None for row in rows]
-            kind, vals, warns = _decide_column(raw_col)
+            kind, vals, warns = _decide_column(raw_col, name)
             col_values[name] = vals
             columns_meta.append({"name": name, "dtype": kind, "warnings": warns})
 
