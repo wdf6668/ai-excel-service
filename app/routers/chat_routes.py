@@ -209,6 +209,12 @@ CHAT_SYSTEM_PROMPT = (
     "**真实存在**同名文件、而用户仍说「新建/建一个」时，先一句话追问：已存在《X.xlsx》，"
     "是覆盖重建还是往里追加？得到答复再出确认。需求是「记一条」这类小改动时，"
     "确认摘要必须包含要记录内容的完整原文，禁止概括掉细节（客户要靠它核对记进去的东西）。\n"
+    "【新会话第一次记账——先问清再动手】每个会话都是全新的：看不到其它会话的账本、"
+    "记忆和历史，所以**禁止凭印象引用别的会话出现过的文件名**。客户发来一句像账目的"
+    "话、但**没明说要记账**（日期+事项+金额，如「11月21日建房打地面，3350」）时，"
+    "先问一句「这句我帮你记到账本里吗？」，并说明打算记到哪——本会话没有账本就一并说"
+    "「当前没有账本，我新建一个《乱记.xlsx》来记？」；客户确认后再出确认卡。"
+    "客户**明确说**「记账/记一笔/记到X里」的，按正常流程直接出卡，不必多问。\n"
     "【记账时间口径——日期列按这四条写】客户让你记一条时，摘要里的日期按以下规则写"
     "（系统严格按摘要执行，写错就是记错）：\n"
     "①**客户没提时间** → 用上方【系统时间】的当前日期和时分，格式「YYYY-MM-DD HH:MM」"
@@ -229,11 +235,11 @@ CHAT_SYSTEM_PROMPT = (
     "如实回答「还没生成，确认需求后点开始处理才会生成」，并推进确认。"
     "绝不允许先说「已存在」、客户一追问又改口「还没建」——这种自相矛盾绝对禁止，"
     "一次回答就要把「方案是否已有、文件是否已生成」两件事区分清楚。\n"
-    "【长期记忆】系统可能注入「该客户的长期记忆」（跨会话既定口径）：回答、需求摘要、"
-    "口径判断都要遵守它；客户本次需求明确改口的以本次为准。客户说「记住…/以后都…/"
-    "别忘了…」这类要长期记住的事，或你从对话中确认了会长期有效的口径（简称映射、"
-    "常用匹配列、客户偏好）时，在回复末尾输出记忆标记（系统会处理并从展示中剥掉，"
-    "每块最多 2 条、一行一条）：\n"
+    "【本会话记忆】系统可能注入「本会话记忆」（只在当前会话内有效，**新会话不继承"
+    "其它会话的记忆**，记忆不互通）：回答、需求摘要、口径判断都要遵守它；客户本次"
+    "需求明确改口的以本次为准。客户说「记住…/别忘了…」这类本会话要记住的事，"
+    "或你从对话中确认了会长期有效的口径（简称映射、常用匹配列、客户偏好）时，"
+    "在回复末尾输出记忆标记（系统会处理并从展示中剥掉，每块最多 2 条、一行一条）：\n"
     "[[MEMORIZE]]\n- 要记住的内容\n[[/MEMORIZE]]\n"
     "客户说「忘掉…/取消记住…」时输出要删除记忆的原文：\n"
     "[[FORGET]]\n- 要删除的记忆原文\n[[/FORGET]]\n"
@@ -281,8 +287,9 @@ def _tidy_query_error(err: str) -> str:
     return s if len(s) <= 300 else s[:300] + "…"
 
 
-def _apply_memory_markers(reply: str, user_id: int) -> str:
-    """解析并剥离记忆标记（[[MEMORIZE]] 增 / [[FORGET]] 删），落到 user_memories 表。
+def _apply_memory_markers(reply: str, user_id: int,
+                         conv_id: int | None = None) -> str:
+    """解析并剥离记忆标记（[[MEMORIZE]] 增 / [[FORGET]] 删），落到**本会话**记忆。
     落库失败只记日志，标记照剥（绝不把标记块露给客户）；永不抛异常。"""
     adds = _MEMORIZE_RE.findall(reply)
     dels = _FORGET_RE.findall(reply)
@@ -290,12 +297,12 @@ def _apply_memory_markers(reply: str, user_id: int) -> str:
         try:
             new_items = [ln.strip() for b in adds for ln in b.splitlines() if ln.strip()]
             if new_items:
-                n = add_entries(user_id, new_items)
-                log.info("聊天记忆新增 uid=%s n=%s %s", user_id, n, new_items)
+                n = add_entries(user_id, new_items, conv_id)
+                log.info("聊天记忆新增 uid=%s conv=%s n=%s %s", user_id, conv_id, n, new_items)
             kws = [ln.strip() for b in dels for ln in b.splitlines() if ln.strip()]
             if kws:
-                n = forget_entries(user_id, kws)
-                log.info("聊天记忆删除 uid=%s n=%s %s", user_id, n, kws)
+                n = forget_entries(user_id, kws, conv_id)
+                log.info("聊天记忆删除 uid=%s conv=%s n=%s %s", user_id, conv_id, n, kws)
         except Exception:  # noqa: BLE001 - 记忆是增强，绝不影响回复
             log.exception("记忆标记处理失败 uid=%s", user_id)
     return _MEMORIZE_RE.sub("", _FORGET_RE.sub("", reply)).strip()
@@ -603,7 +610,7 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
         "ORDER BY id DESC LIMIT 8", (conv_id,))
     history = [dict(r) for r in reversed(history_rows)][:-1]  # 去掉刚插入的本条
     file_ctx, file_paths = _conv_file_context(conv_id)
-    mem_text = memory_block(user["id"])  # 长期记忆（空=不注入，零变化；永不抛异常）
+    mem_text = memory_block(user["id"], conv_id)  # 长期记忆（空=不注入，零变化；永不抛异常）
 
     # 注入真实日期供「今天/明天」换算（只进 LLM 消息，不落库不显示给客户；
     # 线上事故：账本「今天」被模型编成半年前的日期，整条链照错执行）
@@ -638,7 +645,7 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
                                        llm_cfg, user["id"], conv_id)
 
     # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
-    reply = _apply_memory_markers(reply, user["id"])
+    reply = _apply_memory_markers(reply, user["id"], conv_id)
 
     # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
@@ -812,7 +819,7 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
         "ORDER BY id DESC LIMIT 8", (conv_id,))
     history = [dict(r) for r in reversed(history_rows)][:-1]
     file_ctx, file_paths = _conv_file_context(conv_id)
-    mem_text = memory_block(user["id"])  # 长期记忆（空=不注入，零变化；永不抛异常）
+    mem_text = memory_block(user["id"], conv_id)  # 长期记忆（空=不注入，零变化；永不抛异常）
     # 语音通话模式：仅在显式 mode=voice_call 时追加口语化提示，普通请求零变化
     mode = str((payload or {}).get("mode") or "")
     system_text = CHAT_SYSTEM_PROMPT + file_ctx + mem_text
@@ -876,7 +883,7 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
                                                llm_cfg, user["id"], conv_id)
 
             # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
-            reply = _apply_memory_markers(reply, user["id"])
+            reply = _apply_memory_markers(reply, user["id"], conv_id)
 
             clean, confirm = _extract_confirm(reply.strip())
             # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）

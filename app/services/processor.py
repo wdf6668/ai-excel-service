@@ -875,13 +875,15 @@ def process_excel_request(user_id: int, file_ids: list[int], instruction: str,
             try:
                 extract_async(user_id, instruction, "",
                               error=f"{err.get('code')}：{err.get('message')}"
-                                    + (f"；{err.get('detail')[:400]}" if err.get("detail") else ""))
+                                    + (f"；{err.get('detail')[:400]}" if err.get("detail") else ""),
+                              conv_id=conversation_id)
             except Exception:  # noqa: BLE001 - 记忆是增强，绝不影响结果返回
                 log.exception("失败教训沉淀调度失败 uid=%s", user_id)
     else:
-        # 成功后后台沉淀该客户的长期记忆（不阻塞交付；失败只记日志）
+        # 成功后后台沉淀**本会话**记忆（不阻塞交付；失败只记日志）
         try:
-            extract_async(user_id, instruction, str(result.get("summary") or ""))
+            extract_async(user_id, instruction, str(result.get("summary") or ""),
+                          conv_id=conversation_id)
         except Exception:  # noqa: BLE001 - 记忆是增强，绝不影响结果返回
             log.exception("记忆沉淀调度失败 uid=%s", user_id)
     return result
@@ -922,7 +924,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
 
     # 长期记忆（v8）：跨会话既定口径注入勘察/计算/接力/对账各轮（空=不注入，零变化）
-    mem_text = memory_block(user_id)
+    mem_text = memory_block(user_id, conversation_id)
 
     # 1) 前置校验（任一失败 → 结构化错误即止，服务不崩）
     if conversation_id:

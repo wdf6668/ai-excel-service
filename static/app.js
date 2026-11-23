@@ -994,6 +994,8 @@ function addConfirmCard(summary) {
         <button type="button" class="btn primary">确认开始处理</button>
       </div>`;
     card.querySelector(".confirm-text").value = summary || "";
+    // 绑定「出卡时的会话」：自动开跑有 800ms 延迟，期间客户切会话也不能把任务写到别的会话
+    card.dataset.convId = state.convId ? String(state.convId) : "";
     const [btnCancel, btnOk] = card.querySelectorAll("button");
     btnOk.onclick = () => runProcess(card.querySelector(".confirm-text").value.trim(), card);
     btnCancel.onclick = () => wrap.remove();  // 取消 → 框消失，继续在聊天框聊，直到再次确认需求
@@ -1059,14 +1061,20 @@ async function runProcess(instruction, card) {
     : "正在处理，请稍候…（可以先关掉页面去忙，完成后回来就能看到结果）");
   thinking.classList.add("thinking");
 
+  // 会话归属以「出卡时绑定的会话」为准（而不是运行时读 state.convId）：
+  // 自动开跑有延迟，期间客户切了会话，也绝不把任务和结果写到别的会话
+  // （线上实锤：新会话出卡后切回旧会话，任务/结果全落到旧会话，客户在新会话看不到）
+  let targetConv = (card && card.dataset && card.dataset.convId)
+    ? Number(card.dataset.convId) : (state.convId || 0);
   // 无会话时先建会话（结果摘要需要落到会话历史）
-  if (!state.convId) {
+  if (!targetConv) {
     try {
       const created = await api("/api/conversations", {
         method: "POST",
         body: { title: instruction.slice(0, 20) || "文件处理" },
       });
       addSessionTab(created);
+      targetConv = created.id;
       loadFiles();  // 文件列表切换为该会话
     } catch (err) {
       thinking.remove();
@@ -1079,7 +1087,7 @@ async function runProcess(instruction, card) {
   }
 
   try {
-    const body = { file_ids: fileIds, instruction, conversation_id: state.convId };
+    const body = { file_ids: fileIds, instruction, conversation_id: targetConv };
     const data = await api("/api/process", { method: "POST", body });
     const outputs = (data.outputs && data.outputs.length)
       ? data.outputs
@@ -1097,7 +1105,11 @@ async function runProcess(instruction, card) {
       }
     }
     await loadFiles();
-    toast("处理完成");
+    if (state.convId && Number(state.convId) !== Number(targetConv)) {
+      toast("处理完成，结果在原来的会话里");
+    } else {
+      toast("处理完成");
+    }
   } catch (err) {
     thinking.remove();
     // 页面等待超时（网关 504）不代表任务失败：后端同步任务在线程池里会继续跑完并落库

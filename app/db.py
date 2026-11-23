@@ -11,7 +11,7 @@ from .config import BASE_DIR
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "app.db"
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -80,15 +80,17 @@ CREATE TABLE IF NOT EXISTS usage_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_logs(user_id);
 
--- v8：客户级长期记忆（跨会话沉淀口径/偏好/术语映射，聊天与处理提示词都注入）
+-- v8：长期记忆（v10 起按会话隔离：conv_id=归属会话，NULL=旧版跨会话记忆·不再注入）
 CREATE TABLE IF NOT EXISTS user_memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
     content TEXT NOT NULL,               -- 一条记忆（一行一个确定口径）
+    conv_id INTEGER,                     -- 归属会话（NULL=旧版全局记忆，不注入任何会话）
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     FOREIGN KEY (user_id) REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS idx_mem_user ON user_memories(user_id);
+CREATE INDEX IF NOT EXISTS idx_mem_conv ON user_memories(conv_id);
 
 -- v9：处理任务运行状态（客户关掉网页后任务仍在后台跑，重开会话能看到「处理中/已完成」）
 CREATE TABLE IF NOT EXISTS job_runs (
@@ -141,6 +143,10 @@ def init_db() -> None:
                 conn.execute("ALTER TABLE users ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0")
             if user_cols and "token_limit" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN token_limit INTEGER NOT NULL DEFAULT 0")
+            # v10 迁移：记忆按会话隔离（新会话不继承旧会话记忆；旧记忆 conv_id=NULL 不再注入）
+            mem_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_memories)")}
+            if mem_cols and "conv_id" not in mem_cols:
+                conn.execute("ALTER TABLE user_memories ADD COLUMN conv_id INTEGER")
             conn.executescript(_SCHEMA)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
