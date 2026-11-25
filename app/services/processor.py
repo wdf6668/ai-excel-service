@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import re
@@ -70,6 +71,26 @@ def clear_progress(conversation_id: int | None) -> None:
         _PROGRESS.pop(int(conversation_id), None)
     except (TypeError, ValueError):
         pass
+
+
+# 勘察结论缓存：同需求 + 同文件（大小/修改时间指纹）+ 同记忆/上下文 才命中，否则走全流程。
+# 只缓存成功结论；文件被原地更新后 mtime 变化即失效，不会用旧结论算新数据。
+_PROBE_CACHE: dict[str, tuple[float, str, str]] = {}
+_PROBE_CACHE_TTL = 3600
+_PROBE_CACHE_MAX = 32
+
+
+def _probe_cache_key(instruction: str, input_paths: list[str],
+                     memory_text: str = "", history: list[dict] | None = None) -> str | None:
+    parts = [instruction or "", memory_text or ""]
+    parts += [f"{m.get('role')}:{(m.get('content') or '')[:300]}" for m in (history or [])[-6:]]
+    for p in input_paths:
+        try:
+            st = os.stat(p)
+            parts.append(f"{p}|{st.st_size}|{int(st.st_mtime)}")
+        except OSError:
+            return None
+    return hashlib.sha1("\n".join(parts).encode("utf-8", "replace")).hexdigest()
 
 
 SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户的需求和文件结构，生成一段 Python 代码。
@@ -185,6 +206,8 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
    df = read_excel(FILE_1_PATH, sheet="名称")    # 指定 sheet
    df = read_excel(FILE_1_PATH, header_row=0)   # 无表头（整表都是数据）
    df = read_excel(FILE_1_PATH, header_row=3)   # 表头在第 3 行（1-based）
+   **参数名只有 sheet 和 header_row，没有 sheet_name**（写成 sheet_name= 会直接
+   TypeError 整轮失败，线上已发生）。
    读取器已处理合并单元格展开、表头定位与逐列类型决策，【文件结构】里的
    [列类型] 就是实际 dtype，直接按它决策。
    **header_row=N 的 N = 字段名行本身的 1-based 行号**（真表头在第2行 → header_row=2，
@@ -226,6 +249,8 @@ PROBE_SYSTEM_PROMPT = """你是一名资深数据工程师的勘察助手。现�
    from app.services.excel_reader import read_excel
    df = read_excel(FILE_1_PATH, sheet=表名)              # 默认自动判定表头
    df = read_excel(FILE_1_PATH, sheet=表名, header_row=N) # 核对摘要后可显式指定
+   **参数名只有 sheet 和 header_row，没有 sheet_name**（写成 sheet_name= 会直接
+   TypeError，线上已发生，整轮白跑）。
    **header_row 语义：N = 字段名行本身的 1-based 行号**。真表头在第2行 → header_row=2
    （不是1！header_row=1 表示字段名就在第1行）。而且读取器默认读会**自动跳过横向合并
    大标题行**——先只用默认读看列名，若列名已是真字段名，就**不要传 header_row**。
@@ -269,7 +294,11 @@ print 最后一行以【勘察结论】开头，3 行以内概括：表头行位
 「【需确认】+ 最多2个具体问题」（例：【需确认】①姓名在第2列还是第3列？②日期取哪一段？），
 此时不要给计算结论；反之只要能按合理假设推进，就照常给结论并写明所用假设。
 **代码要短**：100 行以内、少注释、print 用一个多行字符串集中输出（否则会被截断，
-截断=没有闭合代码块=勘察作废）。所有数字必须由代码计算得出，禁止心算。"""
+截断=没有闭合代码块=勘察作废）。所有数字必须由代码计算得出，禁止心算。
+**代码健壮性（线上事故，必须遵守）**：①变量必须先定义再引用——禁止把「步骤N：」的
+说明写成会求值的 print(f"...{变量}...")，步骤说明只能写成 # 注释；②集中输出用的多行
+字符串必须是**普通字符串**（不要加 f 前缀、不要在里面写 {变量}），所有数字先算进变量、
+再拼接进去；③每行 print 只输出已经算好的结果，不要引用尚未计算的变量。"""
 
 
 def fail(code: str, message: str, detail: str = "") -> dict:
@@ -1038,6 +1067,12 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     # 封装为可重跑的 _do_probe：补口径后会重新勘察（自动接力环）。
     def _do_probe(instr: str) -> tuple[str, str]:
         """跑一轮勘察。返回 (probe_text, need_confirm_questions)；失败退化返回 ("","")。"""
+        cache_key = _probe_cache_key(instr, input_paths, mem_text, history)
+        if cache_key:
+            hit = _PROBE_CACHE.get(cache_key)
+            if hit and time.time() - hit[0] < _PROBE_CACHE_TTL:
+                log.info("勘察命中缓存 uid=%s（省一轮 LLM）", user_id)
+                return hit[1], hit[2]
         p_text = ""
         p_feedback = ""
         p_questions = ""
@@ -1079,6 +1114,11 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
             p_err = (pres.get("traceback") or pres.get("stderr") or "")[:TRACEBACK_LIMIT]
             log.warning("勘察轮执行失败 uid=%s 第%s次 %s", user_id, p_attempt, p_err[:300])
             p_feedback = f"上一次勘察代码执行报错：\n{p_err}"
+        if p_text and cache_key:
+            if len(_PROBE_CACHE) >= _PROBE_CACHE_MAX:
+                _oldest = min(_PROBE_CACHE, key=lambda k: _PROBE_CACHE[k][0])
+                _PROBE_CACHE.pop(_oldest, None)
+            _PROBE_CACHE[cache_key] = (time.time(), p_text, p_questions)
         return p_text, p_questions
 
     # 追加类快车道：CONFIRM 句式「往《X.xlsx》追加一行…」（r62 放宽：原判据要求模型
