@@ -18,6 +18,8 @@ from ..services.code_extract import extract_python_code
 from ..services.llm_client import LLMError, llm_chat, llm_chat_stream, resolve_user_llm
 from ..services.processor import _is_quick_append, query_excel_data
 from ..services.memory import add_entries, forget_entries, memory_block
+from ..services.reminder import (add_reminder, confirm_text, has_time_word,
+                                 is_future, normalize_at, reminder_block)
 from ..usage import log_usage
 
 log = logging.getLogger(__name__)
@@ -209,6 +211,22 @@ CHAT_SYSTEM_PROMPT = (
     "**真实存在**同名文件、而用户仍说「新建/建一个」时，先一句话追问：已存在《X.xlsx》，"
     "是覆盖重建还是往里追加？得到答复再出确认。需求是「记一条」这类小改动时，"
     "确认摘要必须包含要记录内容的完整原文，禁止概括掉细节（客户要靠它核对记进去的东西）。\n"
+    "【记事提醒——目的明确就直接记，不出确认卡】客户让你记一件事、到某个时间提醒他"
+    "（「12月1号朋友结婚，11月30号提醒我」「明天下午3点叫我开会」「记得提醒我交电费」）时：\n"
+    "①**事情和时间都明确 → 直接输出提醒标记，禁止输出 CONFIRM 确认卡**——系统会落库并用"
+    "标准话术回复客户，你不用自己解释；\n"
+    "②时间一律按**北京时间**换算成绝对时间，格式 YYYY-MM-DD HH:MM；\n"
+    "③客户**没说几点** → 时间写当天 08:00（回复措辞由系统补，你不要自己解释默认值）；\n"
+    "④客户只说「上午/下午/中午/晚上」没给具体钟点 → 先问一句几点，不要自己编钟点；\n"
+    "⑤事情或时间不明确 → 先用一句话问清，不要输出标记；\n"
+    "⑥**带金额的收支记账仍走 CONFIRM 流程，不要用 REMIND**；\n"
+    "⑦标记格式（块内文字不会显示给客户，示例只是格式，照客户真实内容填）：\n"
+    "[[REMIND]]\n"
+    "时间：YYYY-MM-DD HH:MM\n"
+    "内容：要提醒的事情原文\n"
+    "[[/REMIND]]\n"
+    "⑧客户问「我记了哪些事」→ 按上方【客户已记的提醒】清单回答；提醒到点由页面弹窗通知，"
+    "**系统不会发短信/打电话/微信通知**，客户问就说「到时间打开这个页面就能看到」。\n"
     "【新会话第一次记账——先问清再动手】每个会话都是全新的：看不到其它会话的账本、"
     "记忆和历史，所以**禁止凭印象引用别的会话出现过的文件名**。客户发来一句像账目的"
     "话、但**没明说要记账**（日期+事项+金额，如「11月21日建房打地面，3350」）时，"
@@ -252,6 +270,7 @@ _CONFIRM_RE = re.compile(r"\[\[CONFIRM\]\](.*?)\[\[/CONFIRM\]\]", re.S)
 _QUERY_RE = re.compile(r"\[\[QUERY\]\](.*?)\[\[/QUERY\]\]", re.S)
 _MEMORIZE_RE = re.compile(r"\[\[MEMORIZE\]\](.*?)\[\[/MEMORIZE\]\]", re.S)
 _FORGET_RE = re.compile(r"\[\[FORGET\]\](.*?)\[\[/FORGET\]\]", re.S)
+_REMIND_RE = re.compile(r"\[\[REMIND\]\](.*?)\[\[/REMIND\]\]", re.S)
 _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 文件A..Z=FILE_1_PATH..FILE_26_PATH，与前端最多 26 个上传位置一致
 
 # 语音通话模式附加提示：mode=voice_call 时追加到系统提示词末尾（普通聊天不带，行为零变化）。
@@ -308,6 +327,50 @@ def _apply_memory_markers(reply: str, user_id: int,
         except Exception:  # noqa: BLE001 - 记忆是增强，绝不影响回复
             log.exception("记忆标记处理失败 uid=%s", user_id)
     return _MEMORIZE_RE.sub("", _FORGET_RE.sub("", reply)).strip()
+
+
+def _apply_remind_marker(reply: str, user_id: int, conv_id: int | None,
+                         user_text: str) -> str:
+    """解析记事提醒标记：目的明确就直接落库（客户要求：不再出确认卡）。
+    时间/内容不合法时不落库、改用追问；永不抛异常，也绝不把标记露给客户。"""
+    m = _REMIND_RE.search(reply)
+    if not m:
+        return reply
+    body = m.group(1) or ""
+    content, at_raw = "", ""
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        t = s[4:] if s.startswith("提醒时间") else s
+        if t.startswith(("时间：", "时间:")):
+            at_raw = t.split("：", 1)[-1] if "：" in t else t.split(":", 1)[-1]
+            continue
+        t = s[4:] if s.startswith("提醒内容") else s
+        if t.startswith(("内容：", "内容:")):
+            content = t.split("：", 1)[-1] if "：" in t else t.split(":", 1)[-1]
+            continue
+        if not content:
+            content = s
+    content = content.strip().strip("「」\"'“”")
+    at_raw = re.sub(r"[（(].*?[）)]", "", at_raw).strip()
+    at = normalize_at(at_raw)
+    if not content:
+        return "想提醒你什么事？跟我说一声，我记下来。"
+    if not at:
+        return "提醒时间我没看准，能说下具体是哪天、几点吗？"
+    if not is_future(at):
+        return f"{at_raw or at} 这个时间已经过去了，你是说明年这个日子，还是换一天？"
+    stated = has_time_word(user_text)
+    if not stated:
+        at = at[:10] + " 08:00"  # 客户没说几点：统一按早上 8 点（不让模型自选时刻）
+    try:
+        add_reminder(user_id, content, at, conv_id)
+        log.info("记事提醒落库 uid=%s conv=%s at=%s", user_id, conv_id, at)
+    except Exception:  # noqa: BLE001 - 提醒是增强，绝不影响聊天主流程
+        log.exception("记事提醒落库失败 uid=%s", user_id)
+        return "刚才没记进去，你再说一遍，我重新记。"
+    return confirm_text(content, at, stated)
 
 
 # 深思自检：CONFIRM 确认卡发出前的第二双眼睛——先复述理解+反查方向词，再核对文件/列真实存在。
@@ -630,7 +693,8 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
         # 语音来源标记：ASR 同音错字常态，强化后端容错规则的针对性（不落库）
         content_llm = "（本条来自语音识别，文字可能有同音错字，请先按上下文纠正成规范文字再理解）\n" + content_llm
     base_messages = ([{"role": "system",
-                       "content": CHAT_SYSTEM_PROMPT + file_ctx + mem_text}]
+                       "content": CHAT_SYSTEM_PROMPT + file_ctx + mem_text
+                                  + reminder_block(user["id"])}]
                      + history + [{"role": "user", "content": content_llm}])
     try:
         reply = llm_chat(
@@ -657,6 +721,8 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
 
     # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
     reply = _apply_memory_markers(reply, user["id"], conv_id)
+    # 记事提醒标记（[[REMIND]]）：目的明确直接落库，不出确认卡、不落 CONFIRM
+    reply = _apply_remind_marker(reply, user["id"], conv_id, content)
 
     # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
@@ -833,7 +899,7 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
     mem_text = memory_block(user["id"], conv_id)  # 长期记忆（空=不注入，零变化；永不抛异常）
     # 语音通话模式：仅在显式 mode=voice_call 时追加口语化提示，普通请求零变化
     mode = str((payload or {}).get("mode") or "")
-    system_text = CHAT_SYSTEM_PROMPT + file_ctx + mem_text
+    system_text = CHAT_SYSTEM_PROMPT + file_ctx + mem_text + reminder_block(user["id"])
     if mode == "voice_call":
         system_text += VOICE_CALL_PROMPT
     # 注入真实日期供「今天/明天」换算（只进 LLM 消息，不落库不显示给客户）
@@ -895,6 +961,8 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
 
             # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
             reply = _apply_memory_markers(reply, user["id"], conv_id)
+            # 记事提醒标记（[[REMIND]]）：目的明确直接落库，不出确认卡、不落 CONFIRM
+            reply = _apply_remind_marker(reply, user["id"], conv_id, content)
 
             clean, confirm = _extract_confirm(reply.strip())
             # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）

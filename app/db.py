@@ -11,7 +11,7 @@ from .config import BASE_DIR
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "app.db"
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -105,6 +105,19 @@ CREATE TABLE IF NOT EXISTS job_runs (
     updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_job_conv ON job_runs(conv_id);
+
+-- v11：记事提醒（站内提醒；时间一律存北京时间 'YYYY-MM-DD HH:MM'，与服务器时区无关）
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    conv_id INTEGER,
+    content TEXT NOT NULL,               -- 要提醒的事（如「12月1日朋友结婚」）
+    remind_at TEXT NOT NULL,             -- 提醒时刻（北京时间）
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending | done
+    created_at TEXT NOT NULL,
+    done_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_remind_due ON reminders(user_id, status, remind_at);
 """
 
 

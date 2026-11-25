@@ -120,6 +120,7 @@ async function showApp(user) {
   if (!state.slots.length) addSlot();  // 至少一个上传位置
   await restoreSessionTabs();  // 刷新后把已有会话标签恢复出来
   await loadFiles();
+  initReminders();  // 到点提醒：进应用即查一次，之后每分钟一轮
 }
 
 function switchView(name) {
@@ -133,6 +134,53 @@ function switchView(name) {
   renderSessionTabs();  // 使用记录视图下熄灭所有会话标签
   if (name === "usage") loadRecords();
   if (name === "admin") { loadAdminLLM(); loadAdminRegister(); loadAdminBackup(); loadAdminUsers(); }
+}
+
+/* ---------- 记事提醒：到点站内弹窗（是否到期由后端按北京时间判定） ----------
+   客户选择只做站内提醒：页面开着时每分钟查一次，到点立即弹；关着页面则下次打开时补弹。 */
+const remindState = { shown: {}, timer: null };
+
+async function pollReminders() {
+  if (!state.user) return;
+  try {
+    const data = await api("/api/reminders/due");
+    (data.reminders || []).forEach(r => {
+      if (remindState.shown[r.id]) return;
+      remindState.shown[r.id] = true;
+      showRemindCard(r);
+    });
+  } catch (e) { /* 静默：提醒失败绝不影响聊天与处理 */ }
+}
+
+function showRemindCard(r) {
+  const box = $("remind-box");
+  if (!box) return;
+  const el = document.createElement("div");
+  el.className = "remind-card";
+  const at = String(r.remind_at || "")
+    .replace(/^\d{4}-/, "").replace("-", "月").replace(" ", "日 ");
+  el.innerHTML = `<div class="rt">提醒 · ${at}</div><div class="rc"></div>`
+    + `<button type="button">知道了</button>`;
+  el.querySelector(".rc").textContent = r.content || "";
+  el.querySelector("button").addEventListener("click", async () => {
+    const btn = el.querySelector("button");
+    btn.disabled = true;
+    try { await api(`/api/reminders/${r.id}/done`, { method: "POST" }); }
+    catch (e) { /* 兜底：接口失败也从界面移除，避免反复打扰 */ }
+    el.remove();
+    if (!box.children.length) box.classList.add("hidden");
+  });
+  box.classList.remove("hidden");
+  box.appendChild(el);
+}
+
+function initReminders() {
+  pollReminders();
+  if (remindState.timer) return;  // 登录/切视图可能多次进入，定时器只建一个
+  remindState.timer = setInterval(pollReminders, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) pollReminders();  // 切回页面立刻补查，不用等下一分钟
+  });
 }
 
 /* ---------- 认证 ---------- */
