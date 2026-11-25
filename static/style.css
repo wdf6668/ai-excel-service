@@ -715,3 +715,30 @@ textarea:focus {
 .remind-card .rt { font-weight: 600; color: var(--primary, #2563eb); margin-bottom: 4px; }
 .remind-card button { margin-top: 8px; padding: 5px 14px; border: 0; border-radius: 6px; background: var(--primary, #2563eb); color: #fff; cursor: pointer; }
 @media (max-width: 640px) { .remind-box { left: 12px; right: 12px; bottom: 12px; max-width: none; } }
+
+/* 客户使用记录（管理员只读弹窗）：概览 + 会话聊天 + 上传/产出文件 */
+.activity-box { width: min(920px, calc(100vw - 32px)); max-height: calc(100vh - 40px); }
+.activity-body { overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.activity-body .muted { margin: 0; }
+.act-sum { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.act-sum > div {
+  background: var(--bg); border-radius: 8px; padding: 8px 10px;
+  font-size: 13px; word-break: break-all; line-height: 1.5;
+}
+.act-sum .muted { font-size: 12px; }
+.act-sec-title { font-weight: 600; font-size: 14px; margin-top: 6px; }
+.act-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.act-table th, .act-table td {
+  text-align: left; padding: 6px 8px;
+  border-bottom: 1px solid var(--border); vertical-align: top;
+}
+.act-table th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.act-table td:first-child { word-break: break-all; }
+.act-table .kind { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #eceef1; color: #475467; white-space: nowrap; }
+.act-table .kind.output { background: #dcfce7; color: #166534; }
+.act-msg-row.hidden { display: none; }
+.act-msgs { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
+.act-msg { background: var(--bg); border-radius: 8px; padding: 6px 10px; }
+.act-msg.user { background: #eef4ff; }
+.act-msg-head { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.act-msg-body { white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.6; }

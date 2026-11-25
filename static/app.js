@@ -1875,6 +1875,13 @@ async function loadAdminUsers() {
         tokCell.appendChild(edit);
       }
 
+      // 使用记录：只读弹窗查看该客户的聊天内容与上传/产出文件
+      const btnActivity = document.createElement("button");
+      btnActivity.className = "btn sm ghost";
+      btnActivity.textContent = "使用记录";
+      btnActivity.title = "查看该客户的聊天内容与上传/产出文件";
+      btnActivity.onclick = () => openActivity(u);
+
       const btnDisable = document.createElement("button");
       btnDisable.className = "btn sm" + (u.disabled ? "" : " danger");
       btnDisable.textContent = u.disabled ? "启用" : "停用";
@@ -1940,6 +1947,7 @@ async function loadAdminUsers() {
         }
       };
 
+      acts.appendChild(btnActivity);
       acts.appendChild(btnDisable);
       acts.appendChild(btnPwd);
       acts.appendChild(btnRole);
@@ -1951,6 +1959,122 @@ async function loadAdminUsers() {
   } catch (err) {
     box.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
   }
+}
+
+/* ---------- 客户使用记录（管理员只读弹窗：聊天内容 + 上传/产出文件） ----------
+   数据来源：/api/admin/users/{id}/activity（概览+会话+文件）、
+   /api/admin/conversations/{id}/messages（点开会话按需加载）、
+   /api/admin/files/{id}/download（下载原件/产出）。 */
+function openActivity(u) {
+  const mask = $("activity-modal");
+  if (!mask) return;
+  $("activity-title").textContent = `使用记录 · ${u.username}`;
+  const body = $("activity-body");
+  body.innerHTML = '<div class="muted">加载中…</div>';
+  mask.classList.remove("hidden");
+
+  api(`/api/admin/users/${u.id}/activity`).then(data => {
+    const convs = data.conversations || [];
+    const files = data.files || [];
+    const tot = data.total || {};
+    const me = data.user || {};
+    body.innerHTML = "";
+
+    // 概览
+    const sum = document.createElement("div");
+    sum.className = "act-sum";
+    sum.innerHTML = `
+      <div><span class="muted">注册时间</span><br>${escapeHtml(me.created_at || "-")}</div>
+      <div><span class="muted">最后活动</span><br>${escapeHtml(tot.last_msg || "-")}</div>
+      <div><span class="muted">会话 / 消息 / 文件</span><br>${convs.length} / ${tot.messages || 0} / ${files.length}</div>
+      <div><span class="muted">TOKEN 已用</span><br>${Number(me.tokens_used || 0).toLocaleString("en-US")}</div>`;
+    body.appendChild(sum);
+
+    // 会话列表：点「查看聊天」展开该会话的全部消息
+    const h1 = document.createElement("div");
+    h1.className = "act-sec-title";
+    h1.textContent = "会话与聊天内容";
+    body.appendChild(h1);
+    if (!convs.length) {
+      body.insertAdjacentHTML("beforeend", '<div class="muted">该客户还没有任何会话（尚未开始使用）。</div>');
+    } else {
+      const t = document.createElement("table");
+      t.className = "act-table";
+      t.innerHTML = `<thead><tr><th>会话</th><th>消息</th><th>最后一条</th><th>操作</th></tr></thead>`;
+      const tb = document.createElement("tbody");
+      convs.forEach(c => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${escapeHtml(c.title || "新会话")}</td>
+          <td>${Number(c.msgs || 0)}</td>
+          <td class="muted">${escapeHtml(c.last_msg || c.created_at || "-")}</td>
+          <td><button class="btn sm ghost" type="button">查看聊天</button></td>`;
+        const msgRow = document.createElement("tr");
+        msgRow.className = "act-msg-row hidden";
+        msgRow.innerHTML = '<td colspan="4"><div class="act-msgs"><span class="muted">加载中…</span></div></td>';
+        const btn = tr.querySelector("button");
+        btn.onclick = async () => {
+          const opening = msgRow.classList.contains("hidden");
+          msgRow.classList.toggle("hidden", !opening);
+          btn.textContent = opening ? "收起聊天" : "查看聊天";
+          if (!opening) return;
+          const box = msgRow.querySelector(".act-msgs");
+          if (box.dataset.loaded) return;  // 已加载过，收起再展开不重复请求
+          try {
+            const r = await api(`/api/admin/conversations/${c.id}/messages`);
+            const msgs = r.messages || [];
+            box.innerHTML = msgs.length ? "" : '<span class="muted">（该会话没有消息）</span>';
+            msgs.forEach(m => {
+              const el = document.createElement("div");
+              el.className = "act-msg " + (m.role === "user" ? "user" : "ai");
+              el.innerHTML = `<div class="act-msg-head"></div><div class="act-msg-body"></div>`;
+              el.querySelector(".act-msg-head").textContent =
+                (m.role === "user" ? "客户" : (m.role === "assistant" ? "AI" : (m.role || "系统")))
+                + "  " + (m.created_at || "");
+              el.querySelector(".act-msg-body").textContent = m.content || "";
+              box.appendChild(el);
+            });
+            box.dataset.loaded = "1";
+          } catch (err) {
+            box.innerHTML = `<span class="muted">加载失败：${escapeHtml(err.message)}</span>`;
+          }
+        };
+        tb.appendChild(tr);
+        tb.appendChild(msgRow);
+      });
+      t.appendChild(tb);
+      body.appendChild(t);
+    }
+
+    // 文件列表：上传原件 + 产出结果，可下载
+    const h2 = document.createElement("div");
+    h2.className = "act-sec-title";
+    h2.textContent = "上传与产出文件";
+    body.appendChild(h2);
+    if (!files.length) {
+      body.insertAdjacentHTML("beforeend", '<div class="muted">该客户没有上传或产出的文件。</div>');
+    } else {
+      const convTitle = {};
+      convs.forEach(c => { convTitle[c.id] = c.title || "新会话"; });
+      const t = document.createElement("table");
+      t.className = "act-table";
+      t.innerHTML = `<thead><tr><th>文件名</th><th>类型</th><th>大小</th><th>时间</th><th>所属会话</th><th>操作</th></tr></thead>`;
+      const tb = document.createElement("tbody");
+      files.forEach(f => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${escapeHtml(f.original_name || "-")}</td>
+          <td><span class="kind ${f.kind === "output" ? "output" : "input"}">${f.kind === "output" ? "产出" : "上传"}</span></td>
+          <td>${fmtSize(Number(f.size || 0))}</td>
+          <td class="muted">${escapeHtml(f.created_at || "-")}</td>
+          <td class="muted">${escapeHtml(convTitle[f.conv_id] || "-")}</td>
+          <td><a class="btn sm ghost" href="/api/admin/files/${f.id}/download">下载</a></td>`;
+        tb.appendChild(tr);
+      });
+      t.appendChild(tb);
+      body.appendChild(t);
+    }
+  }).catch(err => {
+    body.innerHTML = `<div class="muted">加载失败：${escapeHtml(err.message)}</div>`;
+  });
 }
 
 /* ---------- 手机端文件栏抽屉（☰ 呼出/收起，遮罩点按关闭；桌面两者均隐藏） ---------- */
@@ -2592,6 +2716,9 @@ async function boot() {
   initMobileMenu();
   initVoice();
   initCall();
+  // 使用记录弹窗关闭（管理员查看客户聊天/文件）
+  const actClose = $("activity-close");
+  if (actClose) actClose.addEventListener("click", () => $("activity-modal").classList.add("hidden"));
 
   document.querySelectorAll(".tab").forEach(t =>
     t.addEventListener("click", () => {

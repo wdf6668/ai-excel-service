@@ -531,3 +531,57 @@ def download_backup(name: str, admin: dict = Depends(current_admin)):
         return fail("NOT_FOUND", "备份文件不存在", status=404)
     media = "application/zip" if path.suffix == ".zip" else "application/octet-stream"
     return FileResponse(path, media_type=media, filename=name)
+
+
+# ---------- 客户使用记录（管理员查看：聊天内容 + 上传/产出文件，只读） ----------
+
+@router.get("/users/{uid}/activity")
+def user_activity(uid: int, admin: dict = Depends(current_admin)):
+    """某客户的完整使用记录：概览 + 会话列表（消息数/最后时间）+ 文件列表。"""
+    u = query_one("SELECT id, username, role, disabled, llm_mode, tokens_used, created_at "
+                  "FROM users WHERE id = ?", (uid,))
+    if u is None:
+        return fail("NOT_FOUND", "用户不存在", status=404)
+    convs = query_all(
+        "SELECT c.id, c.title, c.created_at, c.closed, count(m.id) AS msgs, "
+        "max(m.created_at) AS last_msg FROM conversations c "
+        "LEFT JOIN messages m ON m.conv_id = c.id WHERE c.user_id = ? "
+        "GROUP BY c.id ORDER BY c.id DESC", (uid,))
+    files = query_all(
+        "SELECT id, kind, original_name, size, created_at, conv_id FROM files "
+        "WHERE user_id = ? ORDER BY id DESC", (uid,))
+    tot = query_one(
+        "SELECT count(*) AS msgs, max(m.created_at) AS last_msg FROM messages m "
+        "JOIN conversations c ON m.conv_id = c.id WHERE c.user_id = ?", (uid,))
+    return ok({
+        "user": dict(u),
+        "conversations": [dict(r) for r in convs],
+        "files": [dict(r) for r in files],
+        "total": {"messages": (tot["msgs"] if tot else 0),
+                  "last_msg": (tot["last_msg"] if tot else None)},
+    })
+
+
+@router.get("/conversations/{cid}/messages")
+def conversation_messages(cid: int, admin: dict = Depends(current_admin)):
+    """某会话的全部聊天内容（只读）。"""
+    conv = query_one("SELECT c.id, c.user_id, c.title, u.username FROM conversations c "
+                     "LEFT JOIN users u ON u.id = c.user_id WHERE c.id = ?", (cid,))
+    if conv is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    msgs = query_all("SELECT id, role, content, created_at FROM messages "
+                     "WHERE conv_id = ? ORDER BY id", (cid,))
+    return ok({"conversation": dict(conv), "messages": [dict(r) for r in msgs]})
+
+
+@router.get("/files/{fid}/download")
+def admin_download(fid: int, admin: dict = Depends(current_admin)):
+    """管理员下载任意客户的文件（上传原件或产出结果）。"""
+    row = query_one("SELECT original_name, stored_path FROM files WHERE id = ?", (fid,))
+    if row is None:
+        return fail("NOT_FOUND", "文件不存在", status=404)
+    path = BASE_DIR / row["stored_path"]
+    if not path.exists():
+        return fail("FILE_MISSING", "文件已不存在", status=404)
+    return FileResponse(path, filename=row["original_name"],
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

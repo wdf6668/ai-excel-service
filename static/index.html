@@ -11,7 +11,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="表格助手">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-<link rel="stylesheet" href="/static/style.css?v=20261125a">
+<link rel="stylesheet" href="/static/style.css?v=20261125c">
 </head>
 <body>
 
@@ -184,6 +184,17 @@
   </div>
 </div>
 
+<!-- 客户使用记录（管理员：聊天内容 + 上传/产出文件，只读） -->
+<div id="activity-modal" class="modal-mask hidden">
+  <div class="modal-box activity-box">
+    <h4 id="activity-title">使用记录</h4>
+    <div id="activity-body" class="activity-body"><div class="muted">加载中…</div></div>
+    <div class="modal-actions">
+      <button class="btn ghost" id="activity-close" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
 <!-- 重置客户密码弹窗（管理后台：输入/生成新密码，保存后回显重置结果） -->
 <div id="reset-modal" class="modal-mask hidden">
   <div class="modal-box">
@@ -243,6 +254,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=20261125b"></script>
+<script src="/static/app.js?v=20261125c"></script>
 </body>
 </html>
