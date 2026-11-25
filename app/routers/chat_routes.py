@@ -20,6 +20,7 @@ from ..services.processor import _is_quick_append, query_excel_data
 from ..services.memory import add_entries, forget_entries, memory_block
 from ..services.reminder import (add_reminder, confirm_text, has_time_word,
                                  is_future, normalize_at, reminder_block)
+from ..services.reminder_ledger import sync_ledger
 from ..usage import log_usage
 
 log = logging.getLogger(__name__)
@@ -367,6 +368,10 @@ def _apply_remind_marker(reply: str, user_id: int, conv_id: int | None,
     try:
         add_reminder(user_id, content, at, conv_id)
         log.info("记事提醒落库 uid=%s conv=%s at=%s", user_id, conv_id, at)
+        try:
+            sync_ledger(user_id, conv_id)  # 台账跟着会话走，失败不影响已经记好的提醒
+        except Exception:  # noqa: BLE001
+            log.exception("提醒台账更新失败 uid=%s conv=%s", user_id, conv_id)
     except Exception:  # noqa: BLE001 - 提醒是增强，绝不影响聊天主流程
         log.exception("记事提醒落库失败 uid=%s", user_id)
         return "刚才没记进去，你再说一遍，我重新记。"
