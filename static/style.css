@@ -208,6 +208,14 @@ main { padding: 16px 24px; }
 }
 .msg.error .bubble { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
 .msg.thinking .bubble { color: var(--muted); font-style: italic; }
+/* 处理进度：阶段文字 + 进度条，百分比持续推进（客户看得到一直在忙） */
+.progress-bubble { min-width: 260px; max-width: 420px; color: var(--muted); }
+.prog-text { font-size: 13px; margin-bottom: 8px; }
+.prog-track { height: 6px; border-radius: 3px; background: #eef0f3; overflow: hidden; }
+.prog-bar {
+  height: 100%; width: 3%; border-radius: 3px; background: var(--primary);
+  transition: width .8s ease;
+}
 /* Trae 式输入区：多行输入框撑满，发送按钮固定在输入框内部右下角 */
 .chat-input { position: relative; padding: 12px; border-top: 1px solid var(--border); background: var(--card); }
 .chat-input textarea {

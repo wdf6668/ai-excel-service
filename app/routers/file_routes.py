@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from ..db import execute, query_all, query_one
 from ..helpers import fail, ok
 from ..services.excel_inspect import inspect_to_text, inspect_workbook, validate_xlsx
 from ..services.excel_reader import load_sheet
-from ..services.processor import process_excel_request
+from ..services.processor import get_progress, process_excel_request
 from ..usage import log_usage
 
 log = logging.getLogger(__name__)
@@ -230,6 +231,25 @@ def job_status(conv_id: int, user: dict = Depends(current_user)):
     if job["status"] == "running" and mins > 20:
         job["status"] = "interrupted"
     job["minutes"] = round(mins, 1)
+    # 实时进度：running 时带阶段与百分比（前端每秒刷新「已进行 x%」，页面等待超时也不瞎等）
+    if job["status"] == "running":
+        job["progress"] = get_progress(conv_id)
+    # done 时带出本次任务的产出文件：前端轮询到完成即可自动出结果卡，无需切会话刷新
+    if job["status"] == "done":
+        outs = query_all(
+            "SELECT id, original_name FROM files "
+            "WHERE conv_id = ? AND user_id = ? AND kind = 'output' AND created_at >= ? "
+            "ORDER BY id", (conv_id, user["id"], job["started_at"] or ""))
+        if not outs:
+            # 原地更新（往已有文件追加/修改）不新建文件记录 → 按摘要里的《文件名》找回
+            m = re.search(r"《([^》]+?)》", job["summary"] or "")
+            if m:
+                row = query_one(
+                    "SELECT id, original_name FROM files WHERE conv_id = ? AND user_id = ? "
+                    "AND original_name = ? ORDER BY id DESC LIMIT 1",
+                    (conv_id, user["id"], m.group(1)))
+                outs = [row] if row else []
+        job["outputs"] = [{"file_id": r["id"], "name": r["original_name"]} for r in outs]
     return ok({"job": job})
 
 

@@ -1019,7 +1019,8 @@ function addResultBubble(summary, outputs) {
     card.className = "result-card";
     const s = document.createElement("div");
     s.className = "result-summary";
-    s.textContent = "✅ " + summary + (outputs.length > 1 ? `（${outputs.length} 个结果文件）` : "");
+    s.textContent = "✅ " + (summary || "结果文件已生成")
+      + (outputs.length > 1 ? `（${outputs.length} 个结果文件）` : "");
     card.appendChild(s);
     outputs.forEach(o => {
       const btn = document.createElement("button");
@@ -1033,6 +1034,71 @@ function addResultBubble(summary, outputs) {
     box.appendChild(wrap);
     scrollChat();
   } catch (e) { toast("结果展示异常，可在左侧「我的文件」中下载", true); }
+}
+
+/* 处理进度气泡：阶段文字 + 进度条 + 百分比，每秒平滑推进。
+   后端阶段目标只在阶段切换时更新（勘察/计算/校验/对账），本地在目标下缓慢爬升，
+   保证客户始终看到「还在动」，不会停在某个数字上像卡死。 */
+function addProgressBubble() {
+  const box = $("chat-messages");
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  const bub = document.createElement("div");
+  bub.className = "bubble progress-bubble";
+  bub.innerHTML = '<div class="prog-text"></div>'
+    + '<div class="prog-track"><div class="prog-bar"></div></div>';
+  div.appendChild(bub);
+  box.appendChild(div);
+  scrollChat();
+  const txt = bub.querySelector(".prog-text");
+  const bar = bub.querySelector(".prog-bar");
+  let shown = 3, target = 5, stage = "正在准备";
+  const paint = () => {
+    txt.textContent = `${stage}……已进行 ${Math.max(1, Math.floor(shown))}%`;
+    bar.style.width = shown.toFixed(1) + "%";
+  };
+  paint();
+  const timer = setInterval(() => {
+    if (shown < target - 12) shown = target - 12;              // 阶段跳变：快速追到目标附近
+    else if (shown < target) shown = Math.min(target, shown + 1.2);
+    else if (shown < 97) shown = Math.min(97, shown + 0.35);   // 阶段内缓慢爬，始终在动
+    paint();
+  }, 1000);
+  return {
+    set(pct, s) {
+      if (s) stage = s;
+      if (typeof pct === "number" && pct > target) target = Math.min(99, pct);
+      paint();
+    },
+    done() { clearInterval(timer); shown = 100; paint(); },
+    remove() { clearInterval(timer); div.remove(); },
+  };
+}
+
+/* 轮询任务状态：页面等待被网关掐断、或客户切走再回来，任务跑完也能自动把结果推出来。
+   返回停止函数。 */
+function watchJob(convId, onUpdate, onDone, onFail) {
+  let stopped = false;
+  let timer = null;
+  const tick = async () => {
+    if (stopped) return;
+    try {
+      const data = await api(`/api/job/${convId}`);
+      const job = data.job;
+      if (!job) return;
+      if (job.status === "running") {
+        onUpdate(job.progress ? job.progress.pct : null,
+                 job.progress ? job.progress.stage : null);
+      } else {
+        stopped = true;
+        clearInterval(timer);
+        if (job.status === "done") onDone(job);
+        else onFail(job);
+      }
+    } catch (e) { /* 网络抖动忽略，下一轮再试 */ }
+  };
+  timer = setInterval(tick, 2500);
+  return () => { stopped = true; clearInterval(timer); };
 }
 
 // 兜底需求文本：聊天里用户说过的原话拼接（file/mock 模式没有 AI 摘要时用）
@@ -1056,10 +1122,7 @@ async function runProcess(instruction, card) {
   if (card) card.querySelectorAll("button").forEach(b => { b.disabled = true; });
   state.busy = true;
   $("chat-send").disabled = true;
-  const thinking = addBubble("assistant", fileIds.length
-    ? `正在分析 ${fileIds.length} 个文件并计算，请稍候…（可以先关掉页面去忙，完成后回来就能看到结果）`
-    : "正在处理，请稍候…（可以先关掉页面去忙，完成后回来就能看到结果）");
-  thinking.classList.add("thinking");
+  const prog = addProgressBubble();
 
   // 会话归属以「出卡时绑定的会话」为准（而不是运行时读 state.convId）：
   // 自动开跑有延迟，期间客户切了会话，也绝不把任务和结果写到别的会话
@@ -1077,7 +1140,7 @@ async function runProcess(instruction, card) {
       targetConv = created.id;
       loadFiles();  // 文件列表切换为该会话
     } catch (err) {
-      thinking.remove();
+      prog.remove();
       addBubble("error", "⚠️ " + err.message);
       if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });
       state.busy = false;
@@ -1086,13 +1149,51 @@ async function runProcess(instruction, card) {
     }
   }
 
+  // 进度轮询（与主请求并行）：主请求被网关 504 掐断时后台仍在跑，轮询到 done 会自动出结果，
+  // 不再要求客户切会话再切回来才看到完成。
+  let settled = false;
+  let stopWatch = null;
+  const finishFromJob = (job) => {
+    if (settled) return;
+    settled = true;
+    prog.done();
+    setTimeout(() => prog.remove(), 900);
+    const sameConv = (Number(state.convId) || 0) === Number(targetConv);
+    const summary = job.summary || "处理完成";
+    const outputs = job.outputs || [];
+    if (sameConv) {
+      // 切回历史里已显示过同一条摘要时不重复出文字卡，只补下载按钮
+      const dup = [...document.querySelectorAll("#chat-messages .msg.assistant .bubble")]
+        .some(b => (b.textContent || "").includes(summary.slice(0, 20)));
+      if (dup) { if (outputs.length) addResultBubble("", outputs); }
+      else addResultBubble(summary, outputs);
+      loadFiles();
+    }
+    toast(sameConv ? "处理完成" : "处理完成，结果在原来的会话里");
+    if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });
+  };
+  const failFromJob = (job) => {
+    if (settled) return;
+    settled = true;
+    prog.remove();
+    addBubble("error", "⚠️ " + (job.error || "处理失败，请重试"));
+    toast("处理失败", true);
+    if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });
+  };
+  stopWatch = watchJob(targetConv,
+    (pct, stage) => { if (pct != null) prog.set(pct, stage); },
+    finishFromJob, failFromJob);
+
   try {
     const body = { file_ids: fileIds, instruction, conversation_id: targetConv };
     const data = await api("/api/process", { method: "POST", body });
+    if (settled) return;  // 轮询已先一步展示结果（正常不会发生，防重复出卡）
+    settled = true;
+    if (stopWatch) stopWatch();
     const outputs = (data.outputs && data.outputs.length)
       ? data.outputs
       : [{ file_id: data.output_file_id, name: data.output_name }];
-    thinking.remove();
+    prog.remove();
     addResultBubble(data.summary, outputs);  // 聊天内出结果卡（摘要已由服务端入库，不整页刷新以免丢卡）
     if (card) {
       const acts = card.querySelector(".confirm-actions");
@@ -1111,17 +1212,19 @@ async function runProcess(instruction, card) {
       toast("处理完成");
     }
   } catch (err) {
-    thinking.remove();
-    // 页面等待超时（网关 504）不代表任务失败：后端同步任务在线程池里会继续跑完并落库
+    // 页面等待超时（网关 504）不代表任务失败：后端同步任务在线程池里会继续跑完并落库。
+    // 进度气泡保留、轮询继续，跑完自动出结果（不再要求客户切会话刷新）。
     if (/50[24]|timeout|超时/i.test(String(err.message || ""))) {
-      addBubble("assistant", "⏳ 页面等待超时了，但处理还在后台继续。可以先关掉页面去忙，"
-        + "过几分钟回到这个会话就能看到结果（别重复点开始，以免算两遍）。");
-      toast("处理仍在后台继续，稍后回来看结果");
+      prog.set(null, "后台仍在处理");
+      toast("页面等待超时，但后台仍在处理，完成后结果会自动出现");
     } else {
+      settled = true;
+      if (stopWatch) stopWatch();
+      prog.remove();
       addBubble("error", "⚠️ " + err.message + (err.detail ? "\n" + tidyDetail(err.detail) : ""));
       toast(err.message, true);
+      if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });  // 失败可原卡重试
     }
-    if (card) card.querySelectorAll("button").forEach(b => { b.disabled = false; });  // 失败可原卡重试
   } finally {
     state.busy = false;
     $("chat-send").disabled = false;

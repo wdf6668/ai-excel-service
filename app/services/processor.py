@@ -36,6 +36,42 @@ PROBE_MAX_CHARS = 4000  # 勘察轮 stdout 注入计算轮的字数上限
 TRACEBACK_LIMIT = 1500
 MAX_OUTPUTS = 10  # 单次处理最多收集的结果文件数（兜底上限）
 
+# 处理进度（供前端轮询展示「已进行 x%」）：conv_id -> {"pct", "stage", "ts"}。
+# 进程内内存表，不落库；服务重启或任务结束即清空，前端按 running 状态显示兜底文案。
+_PROGRESS: dict[int, dict] = {}
+
+
+def set_progress(conversation_id: int | None, pct: int, stage: str) -> None:
+    """更新某会话的当前处理进度（0-100）。任何异常静默忽略，绝不影响处理本身。"""
+    if not conversation_id:
+        return
+    try:
+        _PROGRESS[int(conversation_id)] = {
+            "pct": max(0, min(100, int(pct))), "stage": stage, "ts": time.time()}
+    except (TypeError, ValueError):
+        pass
+
+
+def get_progress(conversation_id: int | None) -> dict | None:
+    """取某会话的当前处理进度；没有则 None。"""
+    if not conversation_id:
+        return None
+    try:
+        return _PROGRESS.get(int(conversation_id))
+    except (TypeError, ValueError):
+        return None
+
+
+def clear_progress(conversation_id: int | None) -> None:
+    """任务结束后清掉进度记录（防内存累积）。"""
+    if not conversation_id:
+        return
+    try:
+        _PROGRESS.pop(int(conversation_id), None)
+    except (TypeError, ValueError):
+        pass
+
+
 SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户的需求和文件结构，生成一段 Python 代码。
 
 硬性规则：
@@ -922,6 +958,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     llm_cfg = resolve_user_llm(user_id)
     if llm_cfg is None:
         return fail("LLM_NOT_GRANTED", "AI 服务未开通，请联系管理员开通AI服务", 403)
+    set_progress(conversation_id, 5, "正在准备文件")
 
     # 长期记忆（v8）：跨会话既定口径注入勘察/计算/接力/对账各轮（空=不注入，零变化）
     mem_text = memory_block(user_id, conversation_id)
@@ -1051,6 +1088,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     # 删除/清空类不走快车道（必须留勘察+对账全程兜底），仍按句式原地更新产出。
     quick_append = _is_quick_append(instruction) and not re.search(
         r"删除|清空|去掉|移除|覆盖|丢弃", instruction[:80])
+    set_progress(conversation_id, 12, "正在勘察表格结构")
     try:
         if create_mode:
             # 无输入文件 = 新建表格：没有表可勘，勘察轮只会白白多烧一跳 LLM（40~60s）
@@ -1081,6 +1119,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     except Exception:  # noqa: BLE001 - 勘察异常绝不阻断任务
         log.exception("勘察轮异常（已忽略，按摘要直接计算）uid=%s", user_id)
         probe_text, probe_questions = "", ""
+    set_progress(conversation_id, 45, "勘察完成，正在生成计算方案")
 
     # 2.6) 勘察歧义自动接力（Agent 化）：勘察提出的问题先由 AI 依据上下文自己答
     # （补口径→重新勘察），只有真正依赖客户主观输入的才抛回客户。
@@ -1132,6 +1171,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         "再针对那一步修正。按新路线输出完整代码。\n\n")
     for round_no in range(1, MAX_ROUNDS + 1):
         rounds = round_no
+        set_progress(conversation_id, 50, "正在生成计算代码")
         reply = llm_chat(_build_messages(instruction, files_info, history,
                                          retry_feedback, probe_text,
                                          memory_text=mem_text),
@@ -1189,6 +1229,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         # 不许重复上一次修法；修完必再校；判不通过但没给修复代码 → 带疑点反馈重新
         # 生成再算，不把可疑结果硬交付；预算耗尽仍有疑点 → 照常交付并把疑点写进摘要
         # 让客户核对。任何异常绝不把已成功的处理倒退为失败（校验是增强不是门禁）。
+        set_progress(conversation_id, 72, "正在校核结果")
         try:
             v_note = ""
             v_fixes = 0  # 已用修复预算（上限 2）
@@ -1267,6 +1308,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         except Exception:  # noqa: BLE001 - 校验轮是增强，异常照常交付原结果
             log.exception("校验轮异常（照常交付原结果）uid=%s", user_id)
 
+        set_progress(conversation_id, 84, "正在与源数据对账")
         # 4) 对账轮（r46）：确定性定量对账——用只读脚本核数字，不看计算代码
         # （防「LLM 自己查自己」的同错盲区）。对账不过 → 带差异重算一次 → 复核；
         # 仍不过 → 标红「数据存疑」交付。对账脚本跑不出结论（file/mock 模式固定文案、
@@ -1417,6 +1459,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
         except Exception:  # noqa: BLE001 - 对账是增强，异常照常交付原结果
             log.exception("对账轮异常（照常交付原结果）uid=%s", user_id)
 
+        set_progress(conversation_id, 94, "正在保存结果文件")
         return _finalize_success(
             user_id=user_id, rows=rows, instruction=instruction, code=code,
             result=result, produced=produced,
@@ -1427,6 +1470,7 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
     _err = last_failure.get("error", {})
     log.warning("处理失败 uid=%s code=%s rounds=%s msg=%s",
                 user_id, _err.get("code"), rounds, _err.get("message"))
+    clear_progress(conversation_id)
     return last_failure
 
 
@@ -1587,6 +1631,7 @@ def _finalize_success(*, user_id: int, rows: list[dict], instruction: str, code:
         except Exception:  # noqa: BLE001
             log.exception("会话摘要写入失败（不影响结果）")
 
+    set_progress(conversation_id, 100, "已完成")
     return {
         "ok": True,
         "outputs": outputs,
