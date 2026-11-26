@@ -29,6 +29,13 @@ router = APIRouter(prefix="/api", tags=["chat"])
 # 聊天系统提示词：需求聊清楚后由 AI 输出确认标记；只问数据时输出 QUERY 标记（系统代跑代码）
 CHAT_SYSTEM_PROMPT = (
     "你是一个友好的 Excel 表格处理助手，用中文简洁回答用户关于表格处理的需求。"
+    "【输出协议——最高优先级，任何模型都必须遵守】"
+    "①客户要生成/修改/新建表格文件时，回复里必须且只能包含一个 "
+    "[[CONFIRM]] 需求摘要 [[/CONFIRM]] 标记块（摘要写清目标文件名、输出列、口径与假设）；"
+    "②聊天回复**永远禁止**出现「已生成/已更新/已完成/已保存/已改好」等结果话术——"
+    "结果由系统处理完成后自动回填，不是你说出来的；"
+    "③信息不足时只问一个最关键的问题，不猜不编；"
+    "④不许把上一轮的结果当成这一轮的结果复述，新要求必须重新出确认卡。\n"
     "【身份口径】只在用户直接问「你是谁 / 你叫什么 / 介绍一下你自己」时才用一句话说明身份"
     "（自称为「Excel 表格处理助手」即可）；平时任何回复都**禁止出现自我介绍句**——"
     "「我是您的 Excel 表格处理助手」「专业的 Excel 表格助手为您服务」这类开场白一律不写，"
@@ -171,7 +178,8 @@ CHAT_SYSTEM_PROMPT = (
     "列名对不上却出确认卡 = 事故级错误（客户拿到错误预期，任务反复完不成）。\n"
     "【数据问答 vs 生成文件】只要用户要「算出/统计出/汇总出结果」并拿到成果"
     "（如算赚了多少钱、各账户合计、分类汇总），一律走上面的 CONFIRM 确认流程生成结果文件——"
-    "处理完成后要明确告诉用户结果文件已生成及文件名；禁止用 QUERY 只在聊天里口头回答这类计算需求。"
+    "文件是否生成、叫什么名字，由系统在处理完成后自动回填给客户，**你不要口头宣布结果**；"
+    "禁止用 QUERY 只在聊天里口头回答这类计算需求。"
     "QUERY 只在用户明确表示「只是随口问一下、不用生成文件」（快问快答的单点查询）时才用，"
     "在回复中输出查询标记块，由系统代为执行并把真实结果回传给你，你再基于结果给出最终回答：\n"
     "[[QUERY]]\n"
@@ -199,6 +207,10 @@ CHAT_SYSTEM_PROMPT = (
     "执行结果由系统在处理完成后自动回填，永远不该由你编造。线上已发生：聊天里写「✅已更新」"
     "但文件根本没动，客户当场发现两次并质问「你能不能诚实一点」——这类假成功是信任事故。"
     "确认卡正文之前的任何一段文字同样禁止带结果话术。\n"
+    "**上一轮真的生成过文件、这一轮客户又提了新要求时，更不能把旧结论搬过来冒充本轮结果**"
+    "（例如客户说「把之前没完成的任务完成」，你必须重新输出 CONFIRM 确认摘要让系统执行，"
+    "不许回复「已生成《XX》」了事）。系统会核对：声称生成的文件若没有对应的处理记录，"
+    "回复会被替换成「还没真正生成」——所以不要冒险编造。\n"
     "【语音输入容错——替客户把听错的字纠正过来】客户消息大量来自语音识别，**同音/近音错字"
     "是常态**（记仗=记账、乱计=乱记、赛=xlsx、日治=日志、这一招=这一条、刷进去=算进去、"
     "进项=收入）：一律**按上下文语义自动纠正后再理解**，禁止因错字反问无关问题、禁止顺着"
@@ -376,6 +388,117 @@ def _apply_remind_marker(reply: str, user_id: int, conv_id: int | None,
         log.exception("记事提醒落库失败 uid=%s", user_id)
         return "刚才没记进去，你再说一遍，我重新记。"
     return confirm_text(content, at, stated)
+
+
+# —— 假成功拦截（弱模型会无视提示词，口头编造「已生成《X》」）——
+# 校验口径：声称生成的《文件名》必须在 files 表里真实存在（任意时间），
+# 或该会话有 summary 提到它的处理记录；否则整个回复改写为诚实话术。
+# 真结果永远由系统在处理完成后回填，聊天回复不该出现结果话术。
+_CLAIM_DONE_RE = re.compile(
+    r"(?:已生成|已更新|已创建|已保存|已经生成|已经更新|生成好了|更新好了)"
+    r"[^。\n]{0,60}?《([^》]{1,120})》")
+_CARD_CLAIM_RE = re.compile(
+    r"(?:确认方案|确认卡)[^。\n]{0,20}(?:已发|发给你|已经发|就等你)|刚把确认方案发给你")
+
+
+def _claimed_file_exists(name: str, user_id: int, conv_id: int | None) -> bool:
+    """声称产出的文件名是否真实存在（客户文件表，或该会话的处理记录里提到过）。"""
+    if query_one("SELECT 1 FROM files WHERE user_id = ? AND original_name = ?",
+                 (user_id, name)):
+        return True
+    if conv_id:
+        return bool(query_one(
+            "SELECT 1 FROM job_runs WHERE conv_id = ? AND user_id = ? AND summary LIKE ?",
+            (conv_id, user_id, "%" + name + "%")))
+    return False
+
+
+def _guard_fake_done(reply: str, user_id: int, conv_id: int | None) -> str:
+    """拦截编造的「已生成/已更新《文件》」：没有真实文件或处理记录就改写回复。"""
+    if not reply:
+        return reply
+    if "[[CONFIRM]]" in reply:
+        return reply  # 带确认卡：由卡片流程处理，正文交给前端展示
+    m = _CLAIM_DONE_RE.search(reply)
+    if m:
+        name = m.group(1).strip()
+        if not _claimed_file_exists(name, user_id, conv_id):
+            log.warning("拦截假成功回复 uid=%s conv=%s 声称文件=%s", user_id, conv_id, name)
+            try:
+                log_usage(user_id, "fake_done_blocked",
+                          {"conv_id": conv_id, "file": name})
+            except Exception:  # noqa: BLE001 - 记账失败不影响拦截
+                pass
+            return (f"我还没有真正生成《{name}》——系统里没有这次的处理记录，"
+                    "刚才那段结果不算数。\n\n"
+                    "请重新说一遍要求，我会生成确认卡；点「开始处理」后系统才会真正执行并生成文件。")
+    if _CARD_CLAIM_RE.search(reply):
+        # 口头说「确认卡已发给你」但实际没有确认卡：不能让客户空等
+        log.warning("拦截虚假确认卡话术 uid=%s conv=%s", user_id, conv_id)
+        return ("我这边还没有生成确认卡，也没有开始处理。请重新描述一下需求，"
+                "我来生成确认卡，确认后系统才会真正执行。")
+    return reply
+
+
+# —— 输出协议强制（所有模型通用）：违规时让模型按协议重答一次，弱模型也能被拉回正轨 ——
+_PROC_INTENT_RE = re.compile(
+    r"(?:生成|导出|筛选|筛出|合并|统计|汇总|去重|排名|排序|整理|拆分|匹配|对比|"
+    r"新建|创建|做一(?:个|张)|提取|追加|更新|修改)"
+    r"[^。\n]{0,30}(?:表|文件|xlsx|excel|名单|台账|账本|数据|记录)")
+_QUESTION_WORDS_RE = re.compile(
+    r"(多少|几个|几家|几笔|几行|是不是|有没有|是否|什么|哪[个些]|怎么样|吗[？?]?\s*$)")
+_PROTOCOL_RETRY_PROMPT = (
+    "【输出协议纠正——必须遵守】你刚才的回复违反了输出协议。请重新回复，只输出合规内容：\n"
+    "· 客户要生成/修改/新建表格文件 → 只输出一个 [[CONFIRM]]…[[/CONFIRM]] 需求摘要块"
+    "（写明目标文件名、输出列、口径、假设），不要写任何「已生成/已更新/已完成/已保存」；\n"
+    "· 信息不足 → 只问一个最关键的问题，不给出任何结果或完成承诺；\n"
+    "· 普通问答 → 直接回答，同样禁止宣称已生成/已修改文件。\n"
+    "禁止只复述需求或宣称完成；文件结果由系统执行后自动回填。"
+)
+
+
+def _looks_like_question(text: str) -> bool:
+    tail = (text or "")[-160:]
+    return ("？" in tail) or ("?" in tail) or ("请告诉我" in tail) or ("确认一下" in tail)
+
+
+def _enforce_protocol(reply: str, user_text: str, user_id: int, conv_id: int | None,
+                      llm_cfg, base_messages: list[dict]) -> str:
+    """所有模型统一输出协议：违规 → 让模型重答一次 → 仍违规才兜底改写。"""
+    if not reply or not reply.strip():
+        return reply
+    if "[[CONFIRM]]" in reply or "[[REMIND]]" in reply or "[[QUERY]]" in reply:
+        return reply
+    violation = ""
+    claim = _CLAIM_DONE_RE.search(reply)
+    if claim and not _claimed_file_exists(claim.group(1).strip(), user_id, conv_id):
+        violation = "虚假结果话术"  # 文件不存在才算违规；引用真实旧文件不拦
+    elif _CARD_CLAIM_RE.search(reply):
+        violation = "虚假确认卡话术"
+    elif (_PROC_INTENT_RE.search(user_text)
+          and not _QUESTION_WORDS_RE.search(user_text)
+          and not _looks_like_question(reply)):
+        violation = "该出确认卡却没出"
+    if not violation:
+        return reply
+    log.warning("回复违反输出协议 uid=%s conv=%s 类型=%s，要求模型重答",
+                user_id, conv_id, violation)
+    fixed = ""
+    try:
+        fixed = llm_chat(base_messages + [
+            {"role": "assistant", "content": reply[:2000]},
+            {"role": "user", "content": _PROTOCOL_RETRY_PROMPT},
+        ], purpose="chat", llm_cfg=llm_cfg, user_id=user_id, attempts=1)
+    except Exception:  # noqa: BLE001 - 纠正失败直接走兜底，不影响聊天主流程
+        log.warning("协议纠正调用失败 uid=%s conv=%s", user_id, conv_id)
+    fixed = (fixed or "").strip()
+    if fixed:
+        fixed = _guard_fake_done(fixed, user_id, conv_id)
+        if "[[CONFIRM]]" in fixed or not (
+                _CLAIM_DONE_RE.search(fixed) or _CARD_CLAIM_RE.search(fixed)):
+            return fixed  # 纠正成功：用合规回复替换
+    # 纠正仍失败：兜底改写（绝不把假结果/空承诺发给客户）
+    return _guard_fake_done(reply, user_id, conv_id)
 
 
 # 深思自检：CONFIRM 确认卡发出前的第二双眼睛——先复述理解+反查方向词，再核对文件/列真实存在。
@@ -728,6 +851,8 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     reply = _apply_memory_markers(reply, user["id"], conv_id)
     # 记事提醒标记（[[REMIND]]）：目的明确直接落库，不出确认卡、不落 CONFIRM
     reply = _apply_remind_marker(reply, user["id"], conv_id, content)
+    # 输出协议强制：违规（假称已生成 / 该出卡没出）→ 让模型按协议重答一次，再兜底
+    reply = _enforce_protocol(reply, content, user["id"], conv_id, llm_cfg, base_messages)
 
     # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
@@ -968,6 +1093,9 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
             reply = _apply_memory_markers(reply, user["id"], conv_id)
             # 记事提醒标记（[[REMIND]]）：目的明确直接落库，不出确认卡、不落 CONFIRM
             reply = _apply_remind_marker(reply, user["id"], conv_id, content)
+            # 输出协议强制：违规（假称已生成 / 该出卡没出）→ 让模型按协议重答一次，再兜底
+            reply = _enforce_protocol(reply, content, user["id"], conv_id,
+                                      llm_cfg, base_messages)
 
             clean, confirm = _extract_confirm(reply.strip())
             # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）
