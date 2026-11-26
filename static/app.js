@@ -368,7 +368,16 @@ function renderConvRail() {
     item.type = "button";
     const active = state.view === "chat" && t.id === state.activeTabId;
     item.className = "conv-rail-item" + (active ? " active" : "");
-    item.textContent = t.label;
+    const name = document.createElement("span");
+    name.className = "rail-name";
+    name.textContent = t.label;
+    const close = document.createElement("span");
+    close.className = "rail-close";
+    close.textContent = "×";
+    close.title = "关闭会话";
+    close.onclick = (e) => { e.stopPropagation(); closeSessionTab(t.id); };
+    item.appendChild(name);
+    item.appendChild(close);
     item.title = t.label;
     item.onclick = () => activateSessionTab(t.id);
     list.appendChild(item);
