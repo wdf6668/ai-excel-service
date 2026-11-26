@@ -318,7 +318,9 @@ function syncViewOffset() {
     return (el && !el.classList.contains("hidden")) ? el.offsetHeight : 0;
   };
   // 20 = main 上下 padding，18 = 原写死 156px 里除元素实测外的固定间隙（宁可略留白，不可把页脚顶出视口）
-  const offset = h(".topbar") + h("#llm-banner") + h(".tabs") + h(".footer") + 38;
+  // 手机端导航条下方还有一条会话横条，也要算进占位
+  const offset = h(".topbar") + h("#llm-banner") + h(".tabs") + h("#conv-rail")
+               + h(".footer") + 38;
   document.body.style.setProperty("--view-offset", offset + "px");
 }
 
@@ -382,6 +384,11 @@ function renderConvRail() {
     item.onclick = () => activateSessionTab(t.id);
     list.appendChild(item);
   });
+  // 手机横条：当前会话自动滑到可见区域（桌面隐藏时此调用无副作用）
+  const act = list.querySelector(".conv-rail-item.active");
+  if (act && act.scrollIntoView) {
+    act.scrollIntoView({ block: "nearest", inline: "center" });
+  }
 }
 
 function initConvRail() {
