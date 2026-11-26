@@ -1084,6 +1084,23 @@ function addResultBubble(summary, outputs) {
   } catch (e) { toast("结果展示异常，可在左侧「我的文件」中下载", true); }
 }
 
+/* 处理完成后以服务端为准刷新聊天与文件列表。
+   场景：长请求/轮询正好赶上服务重启（网关 502），前端拿不到完成状态，
+   本地也没渲染结果——这里直接拉一次消息和文件，保证结果一定出现在当前会话。 */
+async function syncAfterProcess(convId) {
+  if (!convId || Number(state.convId) !== Number(convId)) return;
+  try {
+    const data = await api(`/api/conversations/${convId}/messages`);
+    const box = $("chat-messages");
+    box.innerHTML = "";
+    (data.messages || []).forEach(m => addBubble(m.role, m.content));
+    const last = (data.messages || [])[data.messages.length - 1];
+    if (last && last.confirm) addConfirmCard(last.confirm);
+    scrollChat();
+  } catch (e) { /* 服务暂不可用：保留本地结果卡，下次切会话会补上 */ }
+  try { await loadFiles(); } catch (e) { /* 同上：文件列表下次刷新 */ }
+}
+
 /* 处理进度气泡：阶段文字 + 进度条 + 百分比，每秒平滑推进。
    后端阶段目标只在阶段切换时更新（勘察/计算/校验/对账），本地在目标下缓慢爬升，
    保证客户始终看到「还在动」，不会停在某个数字上像卡死。 */
@@ -1215,6 +1232,7 @@ async function runProcess(instruction, card) {
         .some(b => (b.textContent || "").includes(summary.slice(0, 20)));
       if (dup) { if (outputs.length) addResultBubble("", outputs); }
       else addResultBubble(summary, outputs);
+      syncAfterProcess(targetConv);  // 再以服务端为准刷新，防止轮询期间服务重启导致漏显示
       loadFiles();
     }
     toast(sameConv ? "处理完成" : "处理完成，结果在原来的会话里");
@@ -1253,6 +1271,7 @@ async function runProcess(instruction, card) {
         acts.appendChild(note);
       }
     }
+    syncAfterProcess(targetConv);  // 以服务端为准再刷一次：结果消息/文件一定可见
     await loadFiles();
     if (state.convId && Number(state.convId) !== Number(targetConv)) {
       toast("处理完成，结果在原来的会话里");
@@ -1260,9 +1279,10 @@ async function runProcess(instruction, card) {
       toast("处理完成");
     }
   } catch (err) {
-    // 页面等待超时（网关 504）不代表任务失败：后端同步任务在线程池里会继续跑完并落库。
-    // 进度气泡保留、轮询继续，跑完自动出结果（不再要求客户切会话刷新）。
-    if (/50[24]|timeout|超时/i.test(String(err.message || ""))) {
+    // 页面等待超时 / 服务重启（网关 5xx）/ 网络闪断都不代表任务失败：后端同步任务在线程池里
+    // 会继续跑完并落库。进度气泡保留、轮询继续，跑完自动出结果（不再要求客户切会话刷新）。
+    if (err.code ? /50[0-9]|timeout|超时/i.test(String(err.message || ""))
+                 : true) {
       prog.set(null, "后台仍在处理");
       toast("页面等待超时，但后台仍在处理，完成后结果会自动出现");
     } else {
