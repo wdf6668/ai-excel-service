@@ -132,7 +132,7 @@ function switchView(name) {
   });
   ["chat", "usage", "admin"].forEach(v => $("view-" + v).classList.toggle("hidden", v !== name));
   renderSessionTabs();  // 使用记录视图下熄灭所有会话标签
-  if (name === "usage") loadRecords();
+  if (name === "usage") { loadRecords(); loadClosedConvs(); }
   if (name === "admin") { loadAdminLLM(); loadAdminRegister(); loadAdminBackup(); loadAdminUsers(); }
 }
 
@@ -463,6 +463,7 @@ async function closeSessionTab(id) {
       return;
     }
     state.sessionTabs.splice(idx, 1);
+    toast("会话已关闭，可在「使用记录 → 已关闭的会话」里恢复");
     if (state.activeTabId === id) {
       state.activeTabId = null;
       const neighbor = state.sessionTabs[idx] || state.sessionTabs[idx - 1];
@@ -1441,6 +1442,55 @@ function renderDay(day, isFirst) {
 
   det.appendChild(body);
   return det;
+}
+
+/* 已关闭的会话：关闭只是收起（closed=1），消息和文件都还在。
+   误点 × 后可在这里一键恢复，恢复后标签和左侧会话栏立即回来。 */
+async function loadClosedConvs() {
+  const box = $("closed-convs");
+  if (!box) return;
+  try {
+    const data = await api("/api/conversations/closed");
+    const list = data.conversations || [];
+    box.innerHTML = "";
+    if (!list.length) {
+      box.innerHTML = '<div class="muted">没有已关闭的会话</div>';
+      return;
+    }
+    list.forEach(c => {
+      const row = document.createElement("div");
+      row.className = "closed-row";
+      const name = document.createElement("span");
+      name.className = "closed-name";
+      name.textContent = c.title || ("会话" + c.id);
+      const meta = document.createElement("span");
+      meta.className = "muted closed-meta";
+      meta.textContent = (c.msgs || 0) + " 条消息";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn sm";
+      btn.textContent = "恢复";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/conversations/${c.id}/reopen`, { method: "POST" });
+          toast("已恢复会话：" + name.textContent);
+          await restoreSessionTabs();   // 重新拉回顶部标签与左侧会话栏
+          switchView("usage");          // 恢复后留在当前页
+          await loadClosedConvs();
+        } catch (err) {
+          toast("恢复失败：" + err.message, true);
+          btn.disabled = false;
+        }
+      };
+      row.appendChild(name);
+      row.appendChild(meta);
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  } catch (e) {
+    box.innerHTML = '<div class="muted">加载失败，请稍后重试</div>';
+  }
 }
 
 async function loadRecords() {

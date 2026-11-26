@@ -513,6 +513,15 @@ textarea:focus {
   .sidebar { width: 196px; }
 }
 
+/* 已关闭的会话行：名称 + 消息数 + 恢复按钮 */
+.closed-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 2px; border-bottom: 1px solid var(--border); font-size: 14px;
+}
+.closed-row:last-child { border-bottom: 0; }
+.closed-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.closed-meta { flex: 0 0 auto; font-size: 12px; }
+
 /* ---------- 手机端左侧常驻会话栏：直接展示不用点开，桌面隐藏 ---------- */
 .conv-rail { display: none; }
 @media (max-width: 640px) {

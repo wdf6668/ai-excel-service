@@ -732,6 +732,28 @@ def list_conversations(user: dict = Depends(current_user)):
     return ok({"conversations": [dict(r) for r in rows]})
 
 
+@router.get("/conversations/closed")
+def list_closed_conversations(user: dict = Depends(current_user)):
+    """已关闭（软关闭）的会话：消息和文件都还在，可一键恢复。"""
+    rows = query_all(
+        "SELECT c.id, c.title, c.created_at, MAX(m.created_at) AS last_msg, "
+        "COUNT(m.id) AS msgs FROM conversations c "
+        "LEFT JOIN messages m ON m.conv_id = c.id "
+        "WHERE c.user_id = ? AND c.closed = 1 GROUP BY c.id ORDER BY c.id DESC LIMIT 50",
+        (user["id"],))
+    return ok({"conversations": [dict(r) for r in rows]})
+
+
+@router.post("/conversations/{conv_id}/reopen")
+def reopen_conversation(conv_id: int, user: dict = Depends(current_user)):
+    """恢复被关闭的会话（closed=0），消息、文件、标签全部回来。"""
+    if _owned_conversation(conv_id, user["id"]) is None:
+        return fail("NOT_FOUND", "会话不存在", status=404)
+    execute("UPDATE conversations SET closed = 0 WHERE id = ? AND user_id = ?",
+            (conv_id, user["id"]))
+    return ok({"id": conv_id, "closed": 0})
+
+
 @router.post("/conversations")
 def create_conversation(user: dict = Depends(current_user), payload: dict | None = None):
     title = str((payload or {}).get("title", "新会话")).strip()[:50] or "新会话"
