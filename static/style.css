@@ -543,17 +543,24 @@ textarea:focus {
   .conv-rail-new:hover { background: rgba(37, 99, 235, .08); }
   .conv-rail-list { display: flex; align-items: center; gap: 6px; }
   .conv-rail-item {
-    flex: 0 0 auto; max-width: 128px;
+    flex: 0 0 auto; max-width: 148px;
+    display: flex; align-items: center; gap: 5px;
     border: 1px solid var(--border); background: #f8fafc;
-    border-radius: 999px; padding: 6px 12px;
+    border-radius: 999px; padding: 5px 6px 5px 12px;
     font-size: 12px; line-height: 1.2; color: #475569; cursor: pointer;
   }
   .rail-name {
-    display: block; max-width: 100px;
+    display: block; max-width: 92px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  /* 手机端不显示关闭 ×（上次误点就是它），关闭改到「使用记录 → 已关闭的会话」恢复 */
-  .rail-close { display: none; }
+  /* 关闭按钮：小圆形 ×，点击弹确认，避免误关（关闭后可从使用记录恢复） */
+  .rail-close {
+    display: inline-flex; align-items: center; justify-content: center;
+    flex: 0 0 auto; width: 18px; height: 18px; border-radius: 50%;
+    background: rgba(0, 0, 0, .06); color: #64748b;
+    font-size: 12px; line-height: 1;
+  }
+  .rail-close:hover { background: rgba(0, 0, 0, .14); color: #111827; }
   .conv-rail-item.active {
     background: rgba(37, 99, 235, .12);
     border-color: rgba(37, 99, 235, .35);

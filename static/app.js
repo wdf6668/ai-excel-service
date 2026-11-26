@@ -377,7 +377,13 @@ function renderConvRail() {
     close.className = "rail-close";
     close.textContent = "×";
     close.title = "关闭会话";
-    close.onclick = (e) => { e.stopPropagation(); closeSessionTab(t.id); };
+    close.onclick = async (e) => {
+      e.stopPropagation();
+      // 手机横条空间小，先确认一次，避免又误点（关闭可恢复，但少打扰）
+      const ok = await confirmModal("关闭会话",
+        `确定关闭《${t.label}》吗？消息和文件都会保留，可在「使用记录 → 已关闭的会话」里恢复。`);
+      if (ok) closeSessionTab(t.id);
+    };
     item.appendChild(name);
     item.appendChild(close);
     item.title = t.label;
