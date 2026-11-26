@@ -115,8 +115,10 @@ async function showApp(user) {
   $("auth-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
   $("user-name").textContent = user.username;
-  // 管理入口仅对管理员显示
+  // 管理入口仅对管理员显示（顶栏标签 + 手机端会话抽屉里的入口）
   $("tab-admin").classList.toggle("hidden", user.role !== "admin");
+  const drawerAdmin = $("conv-drawer-admin");
+  if (drawerAdmin) drawerAdmin.classList.toggle("hidden", user.role !== "admin");
   if (!state.slots.length) addSlot();  // 至少一个上传位置
   await restoreSessionTabs();  // 刷新后把已有会话标签恢复出来
   await loadFiles();
@@ -347,7 +349,78 @@ function renderSessionTabs() {
     span.appendChild(close);
     box.appendChild(span);
   });
+  renderConvDrawer();  // 手机端会话抽屉与顶部标签同源，保持一致
   syncViewOffset();  // 标签行数变化（手机端换行）→ 重算聊天区顶部占位
+}
+
+/* ---------- 手机端会话抽屉：左侧滑出，会话列表 + 新建 + 使用记录/管理 ---------- */
+function renderConvDrawer() {
+  const list = $("conv-drawer-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.sessionTabs.length) {
+    const p = document.createElement("div");
+    p.className = "muted conv-drawer-empty";
+    p.textContent = "还没有会话，点上面「新建会话」开始。";
+    list.appendChild(p);
+    return;
+  }
+  state.sessionTabs.forEach(t => {
+    const item = document.createElement("button");
+    item.type = "button";
+    const active = state.view === "chat" && t.id === state.activeTabId;
+    item.className = "conv-item" + (active ? " active" : "");
+    const name = document.createElement("span");
+    name.className = "conv-item-name";
+    name.textContent = t.label;
+    const close = document.createElement("span");
+    close.className = "conv-item-close";
+    close.textContent = "×";
+    close.title = "关闭会话";
+    close.onclick = (e) => { e.stopPropagation(); closeSessionTab(t.id); };
+    item.appendChild(name);
+    item.appendChild(close);
+    item.onclick = () => { closeConvDrawer(); activateSessionTab(t.id); };
+    list.appendChild(item);
+  });
+}
+
+function openConvDrawer() {
+  renderConvDrawer();
+  const d = $("conv-drawer"), m = $("conv-mask");
+  if (d) d.classList.add("open");
+  if (m) m.classList.remove("hidden");
+}
+
+function closeConvDrawer() {
+  const d = $("conv-drawer"), m = $("conv-mask");
+  if (d) d.classList.remove("open");
+  if (m) m.classList.add("hidden");
+}
+
+function initConvDrawer() {
+  const btn = $("btn-conv-drawer");
+  if (!btn) return;
+  btn.onclick = openConvDrawer;
+  const close = $("conv-drawer-close");
+  if (close) close.onclick = closeConvDrawer;
+  const mask = $("conv-mask");
+  if (mask) mask.onclick = closeConvDrawer;
+  const nw = $("conv-drawer-new");
+  if (nw) nw.onclick = () => { closeConvDrawer(); createConversation(); };
+  const usage = $("conv-drawer-usage");
+  if (usage) usage.onclick = () => { closeConvDrawer(); switchView("usage"); };
+  const admin = $("conv-drawer-admin");
+  if (admin) admin.onclick = () => { closeConvDrawer(); switchView("admin"); };
+  const logout = $("conv-drawer-logout");
+  if (logout) logout.onclick = async () => {
+    closeConvDrawer();
+    try { await api("/api/auth/logout", { method: "POST" }); } catch (e) { /* 本地也退出 */ }
+    showAuth();
+  };
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 640) closeConvDrawer();  // 放大到桌面时收起，避免残留遮罩
+  });
 }
 
 /* 新建后端会话 → 追加标签并激活；有会话名用会话名，否则默认“会话N” */
@@ -2734,6 +2807,7 @@ async function boot() {
 
   await initAuth();
   initMobileMenu();
+  initConvDrawer();
   initVoice();
   initCall();
   // 使用记录弹窗关闭（管理员查看客户聊天/文件）

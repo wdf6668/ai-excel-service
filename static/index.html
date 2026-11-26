@@ -11,7 +11,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="表格助手">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-<link rel="stylesheet" href="/static/style.css?v=20261125c">
+<link rel="stylesheet" href="/static/style.css?v=20261125d">
 </head>
 <body>
 
@@ -50,6 +50,7 @@
   <div id="llm-banner" class="banner hidden">⚠️ 尚未配置大模型接口，AI 聊天与文件处理暂不可用，其余功能正常。请联系管理员开通AI服务。</div>
 
   <nav class="tabs">
+    <button class="tab" id="btn-conv-drawer" type="button" title="打开会话列表">☰ 列表</button>
     <button class="tab active" data-view="chat">会话</button>
     <span id="session-tabs" class="session-tabs"></span>
     <button class="tab" id="btn-new-conv" title="新建会话">＋ 新会话</button>
@@ -123,6 +124,22 @@
 
 <!-- 手机端：文件栏抽屉的半透明遮罩（点它收起，仅 ≤640px 显示） -->
 <div id="menu-mask"></div>
+
+<!-- 手机端：会话列表抽屉（左侧滑出，标题+新建+会话列表+使用记录/管理） -->
+<div id="conv-mask" class="conv-mask hidden"></div>
+<aside id="conv-drawer" class="conv-drawer" aria-label="会话列表">
+  <div class="conv-drawer-head">
+    <span>会话</span>
+    <button type="button" class="conv-drawer-close" id="conv-drawer-close" title="收起">✕</button>
+  </div>
+  <button type="button" class="btn primary block" id="conv-drawer-new">＋ 新建会话</button>
+  <div class="conv-drawer-list" id="conv-drawer-list"></div>
+  <div class="conv-drawer-foot">
+    <button type="button" class="btn ghost block" id="conv-drawer-usage">📊 使用记录</button>
+    <button type="button" class="btn ghost block hidden" id="conv-drawer-admin">⚙️ 管理后台</button>
+    <button type="button" class="btn ghost block" id="conv-drawer-logout">退出登录</button>
+  </div>
+</aside>
 
 <!-- 语音通话（打电话）全屏界面：聆听 / 思考 / 播报 三态 -->
 <div id="call-view" class="hidden">
@@ -254,6 +271,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=20261125d"></script>
+<script src="/static/app.js?v=20261125e"></script>
 </body>
 </html>

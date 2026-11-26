@@ -513,6 +513,57 @@ textarea:focus {
   .sidebar { width: 196px; }
 }
 
+/* ---------- 会话抽屉（仅手机端）：桌面不显示，手机端从左滑出，不再挤顶部标签 ---------- */
+#btn-conv-drawer { display: none; }
+.conv-mask { position: fixed; inset: 0; z-index: 94; background: rgba(17, 24, 39, .45); }
+.conv-mask.hidden { display: none; }
+.conv-drawer {
+  position: fixed; top: 0; left: 0; bottom: 0; z-index: 95;
+  width: min(300px, 80vw);
+  background: var(--card);
+  border-right: 1px solid var(--border);
+  box-shadow: 8px 0 28px rgba(0, 0, 0, .22);
+  padding: 14px;
+  display: flex; flex-direction: column; gap: 10px;
+  transform: translateX(-105%);
+  transition: transform .22s ease, visibility 0s linear .22s;
+  visibility: hidden;  /* 收起时不参与点击/焦点 */
+  overflow-y: auto;
+}
+.conv-drawer.open {
+  transform: none;
+  visibility: visible;
+  transition: transform .22s ease;
+}
+.conv-drawer-head {
+  display: flex; align-items: center; justify-content: space-between;
+  font-weight: 600; font-size: 16px; padding: 2px 2px 6px;
+}
+.conv-drawer-close {
+  border: 0; background: transparent; font-size: 15px; cursor: pointer;
+  color: #6b7280; padding: 4px 8px; border-radius: 8px; line-height: 1;
+}
+.conv-drawer-close:hover { background: rgba(0, 0, 0, .06); color: #111827; }
+.conv-drawer-list { display: flex; flex-direction: column; gap: 4px; min-height: 40px; }
+.conv-drawer-empty { font-size: 13px; padding: 8px 4px; }
+.conv-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+  border: 0; background: transparent; padding: 10px; border-radius: 10px;
+  font-size: 14px; color: inherit; cursor: pointer;
+}
+.conv-item:hover { background: rgba(37, 99, 235, .07); }
+.conv-item.active { background: rgba(37, 99, 235, .12); color: var(--primary); font-weight: 600; }
+.conv-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-item-close {
+  flex: 0 0 auto; width: 22px; height: 22px; line-height: 20px; text-align: center;
+  border-radius: 6px; color: #94a3b8;
+}
+.conv-item-close:hover { background: rgba(0, 0, 0, .08); color: #334155; }
+.conv-drawer-foot {
+  margin-top: auto; display: flex; flex-direction: column; gap: 8px;
+  padding-top: 10px; border-top: 1px solid var(--border);
+}
+
 /* ---------- 手机端（≤640px）：单列聊天 + 文件栏改抽屉，只在手机宽度生效，桌面样式不动 ---------- */
 @media (max-width: 640px) {
   /* 顶栏：☰ 呼出文件菜单；顶栏压在抽屉之上保证 ☰ 始终可点；账号名小字+省略号收纳。
@@ -532,10 +583,12 @@ textarea:focus {
   #brand-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .topbar-right .btn { padding: 6px 10px; font-size: 13px; white-space: nowrap; }
 
-  /* 导航条紧凑，会话标签横滑不换行撑爆（客户反馈换行铺开不好看，改回横滑条） */
-  .tabs { padding: 6px 8px 0; }
+  /* 导航条紧凑：会话标签收进左侧抽屉，顶部只留「☰ 列表 / 会话 / 使用记录 / 管理」，
+     不再把会话标签横着挤在顶部 */
+  .tabs { padding: 6px 8px 0; gap: 4px; }
   .tab { padding: 8px 10px; font-size: 13px; }
-  #btn-new-conv { padding: 8px 10px; }
+  #btn-conv-drawer { display: inline-flex; align-items: center; }
+  #session-tabs, #btn-new-conv { display: none; }
   main { padding: 10px; }
   .footer { padding: 10px; font-size: 11px; }
 
