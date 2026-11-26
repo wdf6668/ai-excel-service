@@ -25,6 +25,35 @@ MOCK_REPLY = (
     "请在 config.yaml 填写 LLM 配置后切换 mode: api。"
 )
 
+# ---------- 推理模型适配（如 agnes-3.0-pro / deepseek-reasoner / o1 系列） ----------
+# 推理模型先输出 reasoning_content（思考），思考 token 与正文共用 max_tokens 预算；
+# 预算不足时它会把预算全部花在思考上、正文为空（finish_reason=length）。
+# 线上实测 agnes-3.0-pro：4096/8192/16384 均正文 0 字，32768 稳定产出完整正文。
+REASONING_MAX_TOKENS = 32768
+_REASONING_HINTS = ("pro", "reasoner", "reasoning", "thinking", "o1", "o3", "o4", "r1")
+
+
+def _is_reasoning_model(name: str) -> bool:
+    """按模型名粗判是否推理模型（宁多判：预算只是上限，非推理模型不会因此变慢）。"""
+    n = (name or "").lower()
+    return any(h in n for h in _REASONING_HINTS)
+
+
+def _effective_max_tokens(cfg: LLMConfig) -> int:
+    """推理模型给足输出预算，普通模型沿用配置值（max_tokens 是上限，不会白花钱）。"""
+    base = int(getattr(cfg, "max_tokens", 4096) or 4096)
+    if _is_reasoning_model(getattr(cfg, "model_name", "")):
+        return max(base, REASONING_MAX_TOKENS)
+    return base
+
+
+def _quota_error(body: str) -> LLMError | None:
+    """服务商 403 余额不足 → 结构化错误（避免用户以为是 Key 或代码坏了）。"""
+    low = body.lower()
+    if "insufficient" in low or "quota" in low or "balance" in low:
+        return LLMError("LLM_QUOTA", f"大模型账户余额不足，请到服务商充值后再用：{body[:200]}")
+    return None
+
 
 def _read_file_script(path_str: str) -> str:
     path = Path(path_str)
@@ -176,17 +205,19 @@ def llm_chat(messages: list[dict], purpose: str = "chat", llm_cfg: LLMConfig | N
         )
 
     url = cfg.api_base_url.rstrip("/") + "/chat/completions"
+    max_tokens = _effective_max_tokens(cfg)  # 推理模型自动放大输出预算
     payload = {
         "model": cfg.model_name,
         "messages": messages,
         "temperature": 0.1,
-        "max_tokens": cfg.max_tokens,
+        "max_tokens": max_tokens,
     }
     headers = {"Authorization": f"Bearer {cfg.api_key}"}
 
     last_err: str = ""
     for attempt in range(max(attempts, 1)):  # 默认首次+一次瞬时错误重试；attempts=1 即超时即止
         try:
+            payload["max_tokens"] = max_tokens  # 思考占满预算时下一轮可能已翻倍
             resp = httpx.post(url, json=payload, headers=headers, timeout=cfg.timeout)
             # 408/429/499/5xx = 瞬时故障可重试；其余 4xx（如 key 无效）重试无意义
             if resp.status_code in (408, 429, 499) or resp.status_code >= 500:
@@ -194,11 +225,29 @@ def llm_chat(messages: list[dict], purpose: str = "chat", llm_cfg: LLMConfig | N
                 log.warning("LLM 调用瞬时失败(第%d次)：%s", attempt + 1, last_err)
                 continue  # 重试一次
             if resp.status_code != 200:
-                # 4xx（如 key 无效）不重试
+                # 403 余额不足单独识别；其余 4xx（如 key 无效）不重试
+                if resp.status_code == 403:
+                    quota = _quota_error(resp.text[:400])
+                    if quota:
+                        raise quota
                 raise LLMError("LLM_API_ERROR", f"大模型接口返回 {resp.status_code}：{resp.text[:300]}")
             data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            msg = choice.get("message") or {}
+            content = msg.get("content")
             if not isinstance(content, str) or not content.strip():
+                reasoning = msg.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning.strip():
+                    # 推理模型把预算全花在思考上（finish_reason=length）：翻倍预算再试一次
+                    last_err = (f"模型思考占满输出预算（max_tokens={max_tokens}，"
+                                f"finish_reason={choice.get('finish_reason')}），未产出正文")
+                    log.warning("LLM 思考占满预算(第%d次)：%s", attempt + 1, last_err)
+                    if attempt + 1 < max(attempts, 1) and max_tokens < 65536:
+                        max_tokens = min(max_tokens * 2, 65536)
+                        continue
+                    raise LLMError("LLM_REASONING_OVERFLOW",
+                                   "模型思考过长，输出预算被思考占满，未返回正文；"
+                                   "请重试一次，或改用非推理模型（如 flash）")
                 raise LLMError("LLM_EMPTY_REPLY", "大模型返回了空内容，请重试")
             # TOKEN 计数：累加本次用量；首次达到上限记一条使用记录便于追溯
             total = _record_tokens(user_id, data.get("usage"))
@@ -268,7 +317,7 @@ def llm_chat_stream(messages: list[dict], purpose: str = "chat",
         "model": cfg.model_name,
         "messages": messages,
         "temperature": 0.1,
-        "max_tokens": cfg.max_tokens,
+        "max_tokens": _effective_max_tokens(cfg),  # 推理模型自动放大输出预算
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -279,6 +328,7 @@ def llm_chat_stream(messages: list[dict], purpose: str = "chat",
     for attempt in range(2):
         got_any = False       # 是否已向客户端吐出过增量
         saw_done = False      # 是否收到 [DONE] 完整结束标记
+        saw_reasoning = False  # 推理模型只吐了思考、没吐正文
         usage = None
         try:
             with httpx.Client(timeout=timeout) as client:
@@ -289,9 +339,13 @@ def llm_chat_stream(messages: list[dict], purpose: str = "chat",
                         log.warning("LLM 流式瞬时失败(第%d次)：%s", attempt + 1, last_err)
                         continue
                     if resp.status_code != 200:
-                        body = resp.read()[:300].decode("utf-8", "replace")
+                        body = resp.read()[:400].decode("utf-8", "replace")
+                        if resp.status_code == 403:
+                            quota = _quota_error(body)
+                            if quota:
+                                raise quota
                         raise LLMError("LLM_API_ERROR",
-                                       f"大模型接口返回 {resp.status_code}：{body}")
+                                       f"大模型接口返回 {resp.status_code}：{body[:300]}")
                     for line in resp.iter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -306,7 +360,11 @@ def llm_chat_stream(messages: list[dict], purpose: str = "chat",
                         if isinstance(obj.get("usage"), dict):
                             usage = obj["usage"]
                         for ch in obj.get("choices") or []:
-                            delta = (ch.get("delta") or {}).get("content")
+                            d_obj = ch.get("delta") or {}
+                            r_delta = d_obj.get("reasoning_content")
+                            if isinstance(r_delta, str) and r_delta:
+                                saw_reasoning = True  # 思考增量：不展示给客户，只做状态判断
+                            delta = d_obj.get("content")
                             if isinstance(delta, str) and delta:
                                 got_any = True
                                 yield {"delta": delta}
@@ -318,8 +376,8 @@ def llm_chat_stream(messages: list[dict], purpose: str = "chat",
                 log.warning("LLM 流式提前结束(第%d次)", attempt + 1)
                 continue
             if not got_any:
-                last_err = "大模型返回了空内容"
-                log.warning("LLM 流式空回复(第%d次)", attempt + 1)
+                last_err = ("模型思考占满输出预算，未返回正文" if saw_reasoning else "大模型返回了空内容")
+                log.warning("LLM 流式空回复(第%d次, 仅思考=%s)", attempt + 1, saw_reasoning)
                 continue
             # 计入 TOKEN 用量（与 llm_chat 同口径：首次触顶记一条使用记录）
             total = _record_tokens(user_id, usage)
