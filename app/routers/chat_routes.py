@@ -227,7 +227,8 @@ CHAT_SYSTEM_PROMPT = (
     "【记事提醒——目的明确就直接记，不出确认卡】客户让你记一件事、到某个时间提醒他"
     "（「12月1号朋友结婚，11月30号提醒我」「明天下午3点叫我开会」「记得提醒我交电费」）时：\n"
     "①**事情和时间都明确 → 直接输出提醒标记，禁止输出 CONFIRM 确认卡**——系统会落库并用"
-    "标准话术回复客户，你不用自己解释；\n"
+    "标准话术回复客户，你不用自己解释；**严禁不输出标记就直接说「已经帮你记好了」**"
+    "（没有标记=系统什么都没记，客户会在台账里找不到）；\n"
     "②时间一律按**北京时间**换算成绝对时间，格式 YYYY-MM-DD HH:MM；\n"
     "③客户**没说几点** → 时间写当天 08:00（回复措辞由系统补，你不要自己解释默认值）；\n"
     "④客户只说「上午/下午/中午/晚上」没给具体钟点 → 先问一句几点，不要自己编钟点；\n"
@@ -343,12 +344,14 @@ def _apply_memory_markers(reply: str, user_id: int,
 
 
 def _apply_remind_marker(reply: str, user_id: int, conv_id: int | None,
-                         user_text: str) -> str:
+                         user_text: str) -> tuple[str, bool]:
     """解析记事提醒标记：目的明确就直接落库（客户要求：不再出确认卡）。
-    时间/内容不合法时不落库、改用追问；永不抛异常，也绝不把标记露给客户。"""
+    时间/内容不合法时不落库、改用追问；永不抛异常，也绝不把标记露给客户。
+    返回（给客户看的回复, 本次是否真的记入提醒台账）——第二个值供协议校验判断
+    「模型口头说已记好、实际没落库」的假承诺。"""
     m = _REMIND_RE.search(reply)
     if not m:
-        return reply
+        return reply, False
     body = m.group(1) or ""
     content, at_raw = "", ""
     for line in body.splitlines():
@@ -369,11 +372,11 @@ def _apply_remind_marker(reply: str, user_id: int, conv_id: int | None,
     at_raw = re.sub(r"[（(].*?[）)]", "", at_raw).strip()
     at = normalize_at(at_raw)
     if not content:
-        return "想提醒你什么事？跟我说一声，我记下来。"
+        return "想提醒你什么事？跟我说一声，我记下来。", False
     if not at:
-        return "提醒时间我没看准，能说下具体是哪天、几点吗？"
+        return "提醒时间我没看准，能说下具体是哪天、几点吗？", False
     if not is_future(at):
-        return f"{at_raw or at} 这个时间已经过去了，你是说明年这个日子，还是换一天？"
+        return f"{at_raw or at} 这个时间已经过去了，你是说明年这个日子，还是换一天？", False
     stated = has_time_word(user_text)
     if not stated:
         at = at[:10] + " 08:00"  # 客户没说几点：统一按早上 8 点（不让模型自选时刻）
@@ -386,8 +389,8 @@ def _apply_remind_marker(reply: str, user_id: int, conv_id: int | None,
             log.exception("提醒台账更新失败 uid=%s conv=%s", user_id, conv_id)
     except Exception:  # noqa: BLE001 - 提醒是增强，绝不影响聊天主流程
         log.exception("记事提醒落库失败 uid=%s", user_id)
-        return "刚才没记进去，你再说一遍，我重新记。"
-    return confirm_text(content, at, stated)
+        return "刚才没记进去，你再说一遍，我重新记。", False
+    return confirm_text(content, at, stated), True
 
 
 # —— 假成功拦截（弱模型会无视提示词，口头编造「已生成《X》」）——
@@ -447,6 +450,23 @@ _PROC_INTENT_RE = re.compile(
     r"[^。\n]{0,30}(?:表|文件|xlsx|excel|名单|台账|账本|数据|记录)")
 _QUESTION_WORDS_RE = re.compile(
     r"(多少|几个|几家|几笔|几行|是不是|有没有|是否|什么|哪[个些]|怎么样|吗[？?]?\s*$)")
+# 弱模型会口头承诺「已经帮你记好了」但不输出 [[REMIND]] → 提醒没落库、台账也没有。
+# 判定口径：出现第一人称完成话术 + 具体时间，且本轮没有任何提醒真正落库。
+_REMIND_CLAIM_RE = re.compile(
+    r"(?:已经?帮你?记好|已经?记好|已经?记下|已记下|已记录|已经?记录|"
+    r"已设置提醒|提醒已设置|已经?设好提醒|已经?提醒你)")
+_REMIND_TIME_HINT_RE = re.compile(
+    r"(?:\d{1,2}\s*月\s*\d{1,2}\s*[日号]|\d{4}-\d{1,2}-\d{1,2}|"
+    r"\d{1,2}\s*[:：]\s*\d{2}|今天|明天|后天|大后天|下[周星期])")
+_REMIND_RETRY_PROMPT = (
+    "【输出协议纠正——必须遵守】你刚才声称已经帮客户记好了提醒，但系统没有收到任何"
+    "提醒标记，实际上什么都没记下。请重新回复：\n"
+    "· 如果时间（年月日+时刻）和事情都已经明确 → 只输出一个提醒标记块：\n"
+    "[[REMIND]]\n时间：YYYY-MM-DD HH:MM\n内容：要提醒的事情原文\n[[/REMIND]]\n"
+    "（只输出这个块，不要额外说明；客户没说具体几点时时间写当天 08:00）\n"
+    "· 如果还缺时间或事情 → 如实说明还没记，并只问一个最关键的问题。\n"
+    "严禁再次声称已经记好。"
+)
 _PROTOCOL_RETRY_PROMPT = (
     "【输出协议纠正——必须遵守】你刚才的回复违反了输出协议。请重新回复，只输出合规内容：\n"
     "· 客户要生成/修改/新建表格文件 → 只输出一个 [[CONFIRM]]…[[/CONFIRM]] 需求摘要块"
@@ -463,7 +483,8 @@ def _looks_like_question(text: str) -> bool:
 
 
 def _enforce_protocol(reply: str, user_text: str, user_id: int, conv_id: int | None,
-                      llm_cfg, base_messages: list[dict]) -> str:
+                      llm_cfg, base_messages: list[dict],
+                      remind_created: bool = False) -> str:
     """所有模型统一输出协议：违规 → 让模型重答一次 → 仍违规才兜底改写。"""
     if not reply or not reply.strip():
         return reply
@@ -475,6 +496,9 @@ def _enforce_protocol(reply: str, user_text: str, user_id: int, conv_id: int | N
         violation = "虚假结果话术"  # 文件不存在才算违规；引用真实旧文件不拦
     elif _CARD_CLAIM_RE.search(reply):
         violation = "虚假确认卡话术"
+    elif (not remind_created and _REMIND_CLAIM_RE.search(reply)
+          and _REMIND_TIME_HINT_RE.search(reply)):
+        violation = "虚假提醒话术"  # 说已记好，但本轮没有提醒真正落库
     elif (_PROC_INTENT_RE.search(user_text)
           and not _QUESTION_WORDS_RE.search(user_text)
           and not _looks_like_question(reply)):
@@ -483,20 +507,32 @@ def _enforce_protocol(reply: str, user_text: str, user_id: int, conv_id: int | N
         return reply
     log.warning("回复违反输出协议 uid=%s conv=%s 类型=%s，要求模型重答",
                 user_id, conv_id, violation)
+    prompt = _REMIND_RETRY_PROMPT if violation == "虚假提醒话术" else _PROTOCOL_RETRY_PROMPT
     fixed = ""
     try:
         fixed = llm_chat(base_messages + [
             {"role": "assistant", "content": reply[:2000]},
-            {"role": "user", "content": _PROTOCOL_RETRY_PROMPT},
+            {"role": "user", "content": prompt},
         ], purpose="chat", llm_cfg=llm_cfg, user_id=user_id, attempts=1)
     except Exception:  # noqa: BLE001 - 纠正失败直接走兜底，不影响聊天主流程
         log.warning("协议纠正调用失败 uid=%s conv=%s", user_id, conv_id)
     fixed = (fixed or "").strip()
+    if fixed and violation == "虚假提醒话术":
+        # 重答拿到 [[REMIND]] 就真正落库（含台账），直接把确认话术给客户
+        fixed, created_now = _apply_remind_marker(fixed, user_id, conv_id, user_text)
+        if created_now:
+            return fixed
     if fixed:
         fixed = _guard_fake_done(fixed, user_id, conv_id)
         if "[[CONFIRM]]" in fixed or not (
-                _CLAIM_DONE_RE.search(fixed) or _CARD_CLAIM_RE.search(fixed)):
+                _CLAIM_DONE_RE.search(fixed) or _CARD_CLAIM_RE.search(fixed)
+                or _REMIND_CLAIM_RE.search(fixed)):
             return fixed  # 纠正成功：用合规回复替换
+    if violation == "虚假提醒话术":
+        # 兜底：绝不让客户以为已经记好了
+        return ("抱歉，刚才那句「已经记好」不算数——系统里没有记下这条提醒。\n\n"
+                "麻烦再说一次：哪天几点、要提醒你什么事（例如：11月28日 14:00 提醒我看闲鱼）。"
+                "我会真正记进提醒台账。")
     # 纠正仍失败：兜底改写（绝不把假结果/空承诺发给客户）
     return _guard_fake_done(reply, user_id, conv_id)
 
@@ -872,9 +908,10 @@ def post_message(conv_id: int, payload: dict, user: dict = Depends(current_user)
     # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
     reply = _apply_memory_markers(reply, user["id"], conv_id)
     # 记事提醒标记（[[REMIND]]）：目的明确直接落库，不出确认卡、不落 CONFIRM
-    reply = _apply_remind_marker(reply, user["id"], conv_id, content)
-    # 输出协议强制：违规（假称已生成 / 该出卡没出）→ 让模型按协议重答一次，再兜底
-    reply = _enforce_protocol(reply, content, user["id"], conv_id, llm_cfg, base_messages)
+    reply, remind_created = _apply_remind_marker(reply, user["id"], conv_id, content)
+    # 输出协议强制：违规（假称已生成 / 假称已记好 / 该出卡没出）→ 让模型重答一次，再兜底
+    reply = _enforce_protocol(reply, content, user["id"], conv_id, llm_cfg,
+                              base_messages, remind_created=remind_created)
 
     # 解析确认标记：有摘要 → 前端弹“需求确认卡”；无标记（含 file/mock 模式）→ confirm=null，
     # 前端回落到常驻“确认开始处理”按钮，任何模式都能继续处理流程
@@ -1114,10 +1151,11 @@ def post_message_stream(conv_id: int, payload: dict, user: dict = Depends(curren
             # 长期记忆标记（[[MEMORIZE]]/[[FORGET]]）解析落库并从回复中剥掉
             reply = _apply_memory_markers(reply, user["id"], conv_id)
             # 记事提醒标记（[[REMIND]]）：目的明确直接落库，不出确认卡、不落 CONFIRM
-            reply = _apply_remind_marker(reply, user["id"], conv_id, content)
-            # 输出协议强制：违规（假称已生成 / 该出卡没出）→ 让模型按协议重答一次，再兜底
+            reply, remind_created = _apply_remind_marker(reply, user["id"], conv_id, content)
+            # 输出协议强制：违规（假称已生成 / 假称已记好 / 该出卡没出）→ 重答一次，再兜底
             reply = _enforce_protocol(reply, content, user["id"], conv_id,
-                                      llm_cfg, base_messages)
+                                      llm_cfg, base_messages,
+                                      remind_created=remind_created)
 
             clean, confirm = _extract_confirm(reply.strip())
             # 深思自检：确认卡发出前的第二双眼睛（自检异常=原样放行，绝不阻断确认流程）
