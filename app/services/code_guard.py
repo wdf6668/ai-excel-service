@@ -12,6 +12,8 @@ IMPORT_WHITELIST = {
     "pandas", "numpy", "openpyxl", "math", "datetime", "re", "json",
     "statistics", "calendar", "decimal", "itertools", "functools",
     "collections", "copy", "string", "typing", "warnings", "time",
+    # random 纯计算、无 I/O，模型常拿它做抽样/打散；放进白名单避免整单被拒重试
+    "random",
     "app",
 }
 

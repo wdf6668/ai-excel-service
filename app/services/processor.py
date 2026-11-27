@@ -160,6 +160,9 @@ SYSTEM_PROMPT = """你是一个 Excel 数据处理代码生成器。根据用户
    会被直接拒绝；全部代码写在顶层。勘察轮同理。
    拼文件路径**不要 import os / os.path / pathlib**：路径变量已注入，直接用 f-string，
    例：out = f"{OUTPUT_DIR}/{意图文件名}.xlsx"（os.path.join 能做的它都能做）。
+   需要抽样/打散**直接用 df.sample(n, random_state=0)**，不必 import random；
+   import 行只保留真正用到的库（pandas / openpyxl / datetime / re），
+   不要写 import os、import random 之类的样板导入——多一行无关导入就会让整单被拒重试。
 7. 表头核对（每个 sheet 生成代码前必做）：结构摘要给出「表头判定」和「原始第1~3行」
    原文。自动判定可能错，你必须核对两者是否一致：
    - 判定「无表头」且原始第1行确实是数据（含数值/日期，或是与后续行同型的记录）→
@@ -1240,7 +1243,11 @@ def _process_impl(user_id: int, file_ids: list[int], instruction: str,
                         user_id, round_no, "；".join(violations[:5]))
             last_failure = fail("CODE_REJECTED",
                                 f"生成的代码包含不被允许的操作：{'；'.join(violations[:5])}")
-            retry_feedback = "上一次代码被安全检查拒绝：" + "；".join(violations[:5]) + "。请移除这些内容后重新输出完整代码。"
+            retry_feedback = ("上一次代码被安全检查拒绝：" + "；".join(violations[:5])
+                              + "。请移除这些内容后重新输出完整代码。"
+                              "导入行只保留真正用到的库（pandas / openpyxl / datetime / re），"
+                              "删掉 import os / import random 等无关导入；文件路径用 f-string 拼接，"
+                              "不要 os.path.join。")
             if round_no >= MAX_ROUNDS - 1:
                 retry_feedback = _SWITCH_HINT + retry_feedback
             continue
